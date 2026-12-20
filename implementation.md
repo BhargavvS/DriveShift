@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED.** FR2 written — in review. FR3 onward not yet written. |
+| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED.** FR4 written — in review. FR5 onward not yet written. |
 
 ---
 
@@ -36,9 +36,9 @@
 | Impl FR | Requirement | Handwritten (B) | Typed spec (A) | Status |
 |---|---|---|---|---|
 | FR1 | Authentication | B-FR1 | A FR-01, FR-02 (part) | ✅ **Finalized** |
-| FR2 | Connect multiple Google accounts | B-FR2 | A FR-02, FR-03 | ✅ Written — in review |
-| FR3 | Storage analysis | B-FR3 | A FR-10 (part), §6.4 | ⏳ Pending |
-| FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ⏳ Pending |
+| FR2 | Connect multiple Google accounts | B-FR2 | A FR-02, FR-03 | ✅ **Finalized** |
+| FR3 | Storage analysis | B-FR3 | A FR-10 (part), §6.4 | ✅ **Finalized** |
+| FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ✅ Written — in review |
 | FR5 | Selection semantics | B-FR6 cases | A FR-07 | ⏳ Pending |
 | FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ⏳ Pending |
 | FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ⏳ Pending |
@@ -603,4 +603,136 @@ shares source items *with*, per D-01).
 
 ---
 
-*FR2 written — in review. Next on approval: FR3 — Storage analysis.*
+*FR2 finalized (including review corrections).*
+
+---
+---
+
+# FR3 — Storage analysis
+
+**Traces to:** B-FR3 ("get the storage of each drive account using the
+`(about.get)` API"), B basic-flow steps 2–3 (calculate total required storage →
+check destination capacity), A §6.4 (`GET /accounts/{accountId}/storage`),
+A FR-10 (preflight storage check is *advisory*).
+**Depends on:** FR1 (session), FR2 (connected account + credential service).
+**Needed by:** FR9 (migration preflight), accounts-page UI. FR3 only *reports*
+storage — it never blocks, copies, or deletes anything.
+
+## 1. Requirement
+
+For any connected account owned by the signed-in user, return that Drive
+account's storage picture — total quota, usage, usage-in-Drive, trash usage —
+**live from Google** at request time, in a normalised shape the frontend and
+preflight can consume. This answers "how full is this account, and how much
+room is plausibly free?" — the input to the basic-flow capacity check.
+
+## 2. Corrections / refinements to B-FR3 (decided)
+
+| B-FR3 / basic flow implies | We implement | Why |
+|---|---|---|
+| "We get the storage of each drive account using `about.get`" | ✅ Kept, server-side via the Google Drive adapter, authenticated as that connected account (FR2 credential service). | Tokens never reach the browser (D-07); one adapter path serves API + worker. |
+| Flow step 3 "Check destination acc[t] capacity" as a hard gate before copying | **Advisory only** (A FR-10): preflight (FR9) *warns/compares* using FR3 data + manifest sizes, but quota can change between check and copy (other apps, shared pooled storage, Workspace policy) and Google may still reject a copy with quota errors mid-job. | A hard gate would give false certainty; mid-job quota failures are classified and reported per file in FR12/FR14 instead. |
+| Storage numbers used directly for arithmetic/display | Normalised + annotated: Google returns strings; `quotaLimit = "-1"`/absent means unlimited/unknown → `null + unlimited` flag, never `-1` bytes shown to users. | Avoids negative/overflow display bugs and false "over quota" alarms. |
+
+## 3. How it is implemented
+
+### 3.1 Components
+
+- **Google Drive adapter** (shared package, FR4+) — new method
+  `GetStorage(ctx, accountID)`: ensure a valid access token via the FR2
+  credential service (transparent refresh; `invalid_grant` → account
+  `REAUTH_REQUIRED`, surfaced to caller), then
+  `GET drive/v3/about?fields=storageQuota`.
+- **Storage service** (application layer) — calls the adapter, normalises the
+  Google `storageQuota` object, computes derived values, stamps `retrievedAt`.
+  No provider types leak past this boundary.
+- **Go API** — `GET /api/v1/accounts/{accountId}/storage` (session + ownership
+  required; another user's account → `404` per FR1).
+- **Next.js** — accounts page usage bar per connected account; destination
+  picker in the migration wizard shows free space next to the destination
+  account (FR7/FR9 consume this). Formatting (GB/TB, %, locale) is frontend-only.
+
+### 3.2 Normalisation rules
+
+Google `about.get` → `storageQuota` (all values are **strings** in the API):
+
+| Google field | Normalised output | Rule |
+|---|---|---|
+| `quotaLimit` | `quotaBytesTotal` | `"-1"` or absent → `null` with `unlimited: true` (real/Google Workspace pooled quotas may not expose a usable limit) |
+| `quotaUsage` | `quotaBytesUsed` | Used across Drive + Trash + (for Google One/Workspace) other Google storage the API counts; treat as the headline "used" |
+| `quotaUsageInDrive` | `quotaBytesUsedInDrive` | Drive-only portion (excludes trash/other) |
+| `quotaUsageTrash` | `quotaBytesUsedTrash` | Trash portion — informational; emptying trash is *not* something DriveShift offers |
+| — (derived) | `quotaBytesFree` | `quotaLimit − quotaUsage` when limit known, else `null`; **clamp at 0** and flag `overQuota` if usage > limit (transient Google-side states happen) |
+| — (derived) | `retrievedAt` | Server time of the Google call — every consumer must treat the snapshot as *advisory and point-in-time* |
+
+Exact wire representation (string vs number for >2⁵³ safety in JS) is fixed in
+`apiDesign.md`; values are byte counts (int64-range) end-to-end in Go.
+
+**No caching/persistence in MVP:** quota changes outside DriveShift (user
+uploads from phone, other apps, Google One changes), so we fetch live per
+request and never store quota on the account row. (FR2's validate endpoint
+already performs a minimal `about.get`; FR3's full `storageQuota` fetch is the
+same call with storage fields — validate may reuse it, but validate must not
+depend on quota fields being present.)
+
+### 3.3 Who consumes it (and how)
+
+- **Accounts page (FR2 UI):** usage bar + "X GB free of Y GB" (or "unlimited /
+  usage not reported by Google"), `REAUTH_REQUIRED` accounts show reconnect
+  instead of stale numbers.
+- **Migration preflight (FR9, later):** after scan, compares
+  `Σ manifest source_size_bytes` (binary items; native Workspace files report
+  no meaningful size — see E5) against destination `quotaBytesFree`. Outcomes:
+  fits → proceed silently; doesn't fit → clear warning/block per FR9 rules;
+  unknown limit → "Google did not report a limit; capacity can't be checked" —
+  never a fabricated pass/fail.
+
+### 3.4 Scope dependency (spike note)
+
+`about.get` needs a metadata-capable scope. Source-intent accounts
+(`drive.readonly`, FR2 §3.2) are expected to succeed. **Destination-intent
+accounts under candidate `drive.file` must be spike-tested for `about.get`**
+(alongside S1–S3): if Google denies storage quota under `drive.file`, the
+destination scope decision (FR2 gate) already falls back to full `drive`;
+until then, a denied storage call degrades to "storage unavailable for this
+account" (below), never a broken accounts page.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | `quotaLimit` is `"-1"` or absent (unlimited/Google One/Workspace pooled) | `quotaBytesTotal: null, unlimited: true, quotaBytesFree: null`; UI shows usage only; preflight says capacity unknown, not "infinite space confirmed". |
+| E2 | Usage > limit, or limit `0` transiently | Clamp free at `0`, set `overQuota`; preflight warns strongly; copying may still be attempted only per FR9 decision — FR3 itself never blocks. |
+| E3 | Workspace pooled storage / Shared Drives | `storageQuota` reflects the *user/My Drive* quota the API reports; Shared Drive quotas and org pooled limits are **not** represented — surfaced as a caveat in preflight text (FR9), not invented numbers. MVP does not migrate Shared Drives (D-08). |
+| E4 | Account `REAUTH_REQUIRED`/disconnected, token refresh fails | Return the standard account-unusable result (no quota numbers, no stale cache — there is none); UI prompts reconnect (FR2). |
+| E5 | Preflight size math vs Google-native files | Docs/Sheets/Slides report size `0`/absent and copies consume real destination quota opaquely; FR9's estimate is therefore a **lower bound** — FR3 data cannot fix this, preflight wording must say so. |
+| E6 | Scope denied (`403 insufficientPermissions`) e.g. `drive.file` destination (§3.4) | Normalised "storage unavailable" result for that account (distinct from `0` usage); account remains usable for FR12 copy paths the spike approved. |
+| E7 | Transient Google `429`/`5xx`/network error | Classified by the adapter (FR14 taxonomy): short bounded retry inside the adapter for this read-only call, then a retryable error to the caller — never infinite retry on a user-facing GET. |
+| E8 | Huge quotas (>2⁵³ bytes, PB-scale Workspace) | int64 in Go; wire format chosen in `apiDesign.md` to avoid JS precision loss; frontend formatting must not round-trip through `Number` unsafely. |
+| E9 | Simultaneous storage checks for many accounts (accounts page) | Frontend fetches per account as cards render; backend calls are independent and parallelisable; a failure on one card does not fail the page. |
+
+## 5. Acceptance criteria
+
+- [ ] `GET /api/v1/accounts/{accountId}/storage` for an owned account returns
+      total/used/in-drive/trash/free + `retrievedAt`, matching Google's
+      `about.get` at call time; another user's account → `404`.
+- [ ] `quotaLimit = "-1"`/absent renders as unlimited-unknown (`null` total/free),
+      never negative bytes; usage-over-limit clamps free to `0` with `overQuota`.
+- [ ] Expired access token → transparent refresh → success; dead refresh token
+      → account marked `REAUTH_REQUIRED`, endpoint returns no fabricated numbers.
+- [ ] Scope-denied storage (E6) degrades to "unavailable" for that account only;
+      the accounts page and other accounts still render.
+- [ ] No quota values are persisted as authoritative state (live fetch only);
+      preflight (FR9) treats FR3 output as advisory point-in-time data.
+
+## 6. Deferred to later documents
+
+- Response field names/types, error codes for E4/E6/E7 → `apiDesign.md`
+  (`GET /api/v1/accounts/{accountId}/storage`).
+- Drive adapter interface shape (`GetStorage`) → FR10/FR4 adapter contract;
+  error taxonomy → FR14.
+- Preflight fit/block/warn rules using these numbers → FR9.
+
+---
+
+*FR3 finalized.*
