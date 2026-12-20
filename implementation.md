@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED.** FR4 written — in review. FR5 onward not yet written. |
+| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4 — FINALIZED** (incl. review corrections). FR5 written — in review. FR6 onward not yet written. |
 
 ---
 
@@ -38,8 +38,8 @@
 | FR1 | Authentication | B-FR1 | A FR-01, FR-02 (part) | ✅ **Finalized** |
 | FR2 | Connect multiple Google accounts | B-FR2 | A FR-02, FR-03 | ✅ **Finalized** |
 | FR3 | Storage analysis | B-FR3 | A FR-10 (part), §6.4 | ✅ **Finalized** |
-| FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ✅ Written — in review |
-| FR5 | Selection semantics | B-FR6 cases | A FR-07 | ⏳ Pending |
+| FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ✅ **Finalized** |
+| FR5 | Selection semantics | B-FR6 cases | A FR-07 | ✅ Written — in review |
 | FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ⏳ Pending |
 | FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ⏳ Pending |
 | FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ⏳ Pending |
@@ -736,3 +736,330 @@ account" (below), never a broken accounts page.
 ---
 
 *FR3 finalized.*
+
+---
+---
+
+# FR4 — Drive browser, search, preview & metadata
+
+**Traces to:** B-frontend notes ("display as displayed in the google drive
+application [Pagination]", select file/folder, migrate button), A FR-04
+(browse), A FR-05 (search), A FR-06 (preview ≠ selection).
+**Depends on:** FR1 (session), FR2 (source-intent account + credential service).
+**Needed by:** FR5 (selection), FR9 (backend re-validation of selected IDs).
+
+## 1. Requirement
+
+A Drive-like browser over **one chosen connected (source) account**: root and
+folder navigation with breadcrumbs, paginated listing, metadata lookup, name
+search, and authorised preview — **without ever loading the whole Drive** and
+without preview/open implying selection. Destination-account browsing is *not*
+needed in MVP (destination root only, D-04); the same endpoints are account-
+generic, and the future destination-folder picker (D-04) will reuse them.
+
+## User scenarios (read this first)
+
+**Scenario 1 — Browse a folder**
+- *Given* the user has connected a Google Drive account, *when* they open the
+  Drive browser, *then* the system displays the root-level files and folders.
+- *When* the user clicks a folder, its contents are displayed and the
+  breadcrumb updates to reflect the current location.
+
+**Scenario 2 — Navigate through a large folder**
+- *Given* a folder contains 500 files, *when* the user opens it, *then* the
+  frontend initially displays only the first 50 items.
+- *When* the user clicks **Load More**, the next page is fetched and appended;
+  previously loaded items remain visible (no full refresh, no whole-folder load).
+
+**Scenario 3 — Preview without selecting**
+- *Given* the user is browsing files, *when* they open a PDF to preview it,
+  *then* the PDF is displayed — and the file does **not** automatically enter
+  the migration selection. Only the checkbox selects (FR5).
+
+**Scenario 4 — Search, then act on a result**
+- *Given* the user types a search term, *when* results return, *then* each hit
+  shows its location (parent) so the user can tell same-named files apart, and
+  selecting/previewing behaves exactly as in normal browsing (Scenarios 1/3).
+
+### Concurrency & consistency behaviour (frontend discipline)
+
+| Situation | Expected behaviour |
+|---|---|
+| User changes folders while an earlier list request is still running | **Ignore the stale response** — the in-flight request is cancelled (`AbortController`) and/or tagged with a navigation generation number; only the newest folder's results are ever displayed. |
+| User changes search text while an earlier search is running | Debounce input, cancel/supersede the old request, **ignore the old search response** when it eventually returns. |
+| User clicks **Load More** multiple times | **Prevent duplicate concurrent page requests** per listing/search context: the button is disabled (or the call de-duplicated) while a page fetch is in flight, so pages append exactly once and in order. |
+| User switches source accounts | **Clear the previous account's results, pagination cursor, and selection state** for the browser view; nothing from account A can render or be carried into account B's view. |
+| User navigates back to a previously visited folder | **Refetch page 1 from the server** — no persistent client cache of listings in MVP, so the view is never silently stale; the breadcrumb stack itself is retained for navigation. |
+
+## 2. Corrections / refinements to B-frontend notes (decided)
+
+| B notes say | We implement | Why |
+|---|---|---|
+| "Fetch all the files & folders & display as displayed in the google drive application [Pagination]" | **Paginated only** (~50/page, backend-capped): each folder view is one `files.list` page; the full tree is *never* recursively loaded for browsing. Recursive traversal exists only in the FR6 scanner, server-side, after a migration is created. | Whole-Drive loads are slow, quota-burning, and crash-prone on large accounts (A FR-04). |
+| "After selecting a folder can't go inside" | **Superseded (D-08):** users may navigate *into* a selected folder; its descendants simply render already-selected (checkboxes locked/disabled per FR5 rules) and can be inspected/previewed. | Locking navigation would make it impossible to verify what a folder selection includes. |
+| Opening/previewing an item in the Drive app | **Preview ≠ selection** (A FR-06): open/preview is a pure read; only the explicit checkbox/"Select to migrate" adds to the selection sent in FR5/FR9. | Prevents accidental migration of everything a user merely looked at. |
+
+## 3. How it is implemented
+
+### 3.1 Components
+
+- **Next.js browser UI** — account picker (source-intent accounts only in MVP),
+  breadcrumb stack, list view with name/type/size/modified columns, folder-open
+  action, per-row checkbox, search box, "load more" via next-page cursor, and a
+  preview pane/modal. Selection state lives in the frontend (FR5) and survives
+  navigation/page loads within the wizard session. The UI enforces the
+  concurrency rules above: every folder/search/account change bumps a request
+  generation, aborts the previous in-flight request, and discards late
+  responses; **Load More** is single-flight per listing context.
+- **Go API** — browser endpoints (§3.6), owns all Google calls; the browser
+  holds no Google token (D-07).
+- **Google Drive adapter** — `ListChildren`, `GetFileMetadata`, `SearchFiles`,
+  `OpenPreviewStream` (metadata + media/export streams), all via the FR2
+  credential service with FR14 error classification.
+
+### 3.2 Listing a folder
+
+`GET /api/v1/accounts/{accountId}/files?parentId=&pageSize=&pageToken=&orderBy=`
+(session + ownership; account must pass the app-level source-capability check
+from granted scopes, FR2 §3.2):
+
+- Root: no `parentId` → Google query `'root' in parents and trashed = false`.
+  Folder: `'<parentId>' in parents and trashed = false`. Parent ID is quoted/
+  escaped server-side — never interpolated raw from the client.
+- `pageSize`: default **50**, clamped to max **100** (≤0 → validation error).
+- `orderBy`: **allowlist only** (`name`, `modifiedTime`, and Google's
+  folder-first variants as finalised in `apiDesign.md`); anything else is
+  rejected, never passed through to Google's query string.
+- Requested Google fields (selective, for latency/quota):
+  `id,name,mimeType,size,modifiedTime,parents,thumbnailLink,webViewLink,iconLink,shortcutDetails,shared,trashed,nextPageToken`.
+- MVP scope of corpus: My Drive only (`supportsAllDrives=false`,
+  `includeItemsFromAllDrives=false` — Shared Drives are deferred, D-08).
+
+### 3.3 Pagination cursor (opaque, encrypted, user-bound)
+
+Google's `pageToken` is **never** exposed raw. The API returns one opaque cursor
+string: `base64url(nonce ‖ AES-256-GCM ciphertext)` of a unified JSON payload
+(same shape for **LIST** and **SEARCH**, so a cursor can never cross operations):
+
+```json
+{
+  "userId": "…uuid…",
+  "accountId": "…uuid…",
+  "operation": "LIST",
+  "parentId": "folder-id-or-null-for-root",
+  "query": null,
+  "orderBy": "name",
+  "pageSize": 50,
+  "googlePageToken": "…",
+  "expiresAt": "2026-…Z"
+}
+```
+
+- **Encrypted, not merely signed:** an HMAC gives integrity only — a
+  Base64-JSON+HMAC cursor would still let the client *read* the embedded Google
+  page token (and context). **AES-256-GCM authenticated encryption** (fresh
+  random nonce per cursor, key `CURSOR_ENCRYPTION_KEY` from env, separate from
+  the token-storage key) gives confidentiality *and* integrity while staying
+  **stateless** (no Redis/PostgreSQL cursor store to maintain). AAD binds
+  `userId + operation + accountId`, so tampering with any of them fails decryption.
+- **Bound to the authenticated user:** on use, the payload's `userId` must equal
+  the session user; `operation` must match the endpoint (LIST vs SEARCH);
+  `accountId` must match the path account; and `parentId` / `query` /
+  `orderBy` / `pageSize` must equal the current request context (`query` is the
+  **normalised** search term — trimmed `q` — for SEARCH, `null` for LIST;
+  `parentId: null` means root for LIST). `expiresAt` is 15 minutes from issuance
+  (each freshly issued page cursor gets its own expiry). Any mismatch, decryption
+  failure, or expiry → `PAGE_TOKEN_INVALID`, and the frontend **resets to page 1**.
+- Google may still invalidate its own token when the underlying folder changes
+  concurrently — that maps to the same reset behaviour (E2). Browser cursors
+  are **separate from FR6 scanner checkpoints** (different lifecycles, A FR-05).
+  Rotating the cursor key intentionally invalidates outstanding cursors (users
+  simply restart at page 1). **Length guard:** cursor inputs longer than
+  **4,096 characters** are rejected as `PAGE_TOKEN_INVALID` *before* any
+  Base64/GCM decoding (cheap abuse bound; legitimate cursors are far shorter).
+
+### 3.4 Item shape & type derivation
+
+Normalised per item (wire format in `apiDesign.md`): `id`, `name`, `mimeType`,
+`type`, `sizeBytes` (absent for native Workspace files/folders), `modifiedTime`,
+`parents[]`, `thumbnailUrl`, `webViewLink`, `iconLink`, `shared`.
+
+`type` is derived server-side from `mimeType` — never trusted from the client:
+
+| Google mimeType | `type` | Browser behaviour |
+|---|---|---|
+| `application/vnd.google-apps.folder` | `FOLDER` | Navigable (open action), selectable (FR5) |
+| `application/vnd.google-apps.shortcut` | `SHORTCUT` | Shown with shortcut badge; target info from `shortcutDetails` if present; not navigable/selectable as a normal file in MVP (FR5 reports skipped shortcuts, D-08) |
+| anything else | `FILE` | Previewable/selectable per type |
+
+Metadata endpoint `GET /api/v1/accounts/{accountId}/files/{fileId}` returns the
+same shape for one item (breadcrumb repair, preview header, FR9's backend
+re-validation reuses this adapter call — the *client-supplied* name/type/size in
+a migration request is never trusted, A FR-07). The metadata request explicitly
+includes the **`trashed`** field: a direct ID lookup can return a trashed item
+(listing already filters `trashed = false`), and `trashed = true` is **rejected
+as not-found** — for metadata, preview authorisation (§3.6), and any later
+selection validation. Trashed items are never previewed or selectable.
+
+### 3.5 Search
+
+`GET /api/v1/accounts/{accountId}/search?q=&pageSize=&pageToken=`:
+
+- Scoped to the one chosen account; `q` required (non-empty after trim,
+  length-capped). Matching is **by file name only** — a name-contains query
+  against the item's name/title, *not* content/full-text or metadata search:
+  `name contains '<q>' and trashed = false`.
+- **Escaping (Google Drive query syntax, applied in this order):** reject
+  control characters/newlines in `q`; escape backslashes first
+  (`\` → `\\`), then apostrophes (`'` → `\'`); wrap the result in single quotes.
+  User input is never raw-interpolated into the query.
+- **Ordering is fixed:** search has no client `orderBy` in MVP — the effective
+  ordering is **`name`** (alphabetical by file name), which is the `orderBy`
+  recorded in the cursor payload (§3.3).
+- Same fields, page size, and encrypted-cursor rules as listing, with the
+  unified payload in SEARCH form (`operation: "SEARCH"`, `parentId: null`,
+  `query` = normalised/trimmed term, `orderBy` = the effective ordering used).
+  Editing the search text changes `query`, which invalidates the old cursor and
+  resets pagination (§3.3).
+- Results include `parents[]` so the UI can show location. Resolving full
+  ancestor *names* for arbitrary search hits is best-effort (known breadcrumb
+  stack/cache, else parent ID only) — search does not fan out extra metadata
+  calls per hit in MVP.
+
+### 3.6 Preview
+
+`GET /api/v1/accounts/{accountId}/files/{fileId}/preview` (optional
+`exportMimeType` for native files). Authorisation *and* metadata lookup happen
+server-side first (owned account + existing, non-trashed file); no token or
+private direct URL ever reaches the client. Preview streams through the backend
+**for viewing only** — migration copy bytes never flow this way (D-01).
+
+| Content | Preview strategy |
+|---|---|
+| Images | Bounded stream (configurable cap `PREVIEW_MAX_BYTES`, default 25 MB) with the Drive-provided `Content-Type`; thumbnail used as poster/fallback |
+| PDF | Streaming via Drive media download (range-capable), cap default 100 MB |
+| Video / audio | Range-capable streaming — `Range` honoured/proxied, no whole-file buffering; exaggerate neither: caps + rate limits apply (E8) |
+| Text (`text/*`, JSON-best-effort) | Read at most cap+1 bytes; over-cap → truncated preview with `X-Preview-Truncated` semantics for the UI |
+| Google Docs/Sheets/Slides | Backend **export** stream per the allowlist below (default `application/pdf`), capped; UI also offers "Open in Google Drive" (`webViewLink`) |
+| Office docs (docx/xlsx/pptx), ZIP/archives, others | **No universal rendering promised:** metadata card + controlled download (attachment disposition, capped) |
+
+**Export allowlist (MVP)** — `exportMimeType` is validated against the source
+file's native type *before* any upstream call; unsupported combinations are
+rejected (`PREVIEW_EXPORT_UNSUPPORTED`, below), never passed through. Supplying
+`exportMimeType` for a non-native file is likewise rejected. Other Google-native
+types (Drawings, Forms, …) are metadata + `webViewLink` only in MVP.
+
+| Source native type | Supported `exportMimeType` values |
+|---|---|
+| `application/vnd.google-apps.document` | `application/pdf` (default), `text/plain`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document` |
+| `application/vnd.google-apps.spreadsheet` | `application/pdf` (default), `text/csv`, `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` |
+| `application/vnd.google-apps.presentation` | `application/pdf` (default), `text/plain`, `application/vnd.openxmlformats-officedocument.presentationml.presentation` |
+
+**Preview errors** (final codes/payloads in `apiDesign.md`; names fixed here so
+the frontend can switch on them): unsupported preview type →
+`PREVIEW_UNSUPPORTED` (UI shows the metadata/download path); content over the
+cap → `PREVIEW_TOO_LARGE` (no unbounded partial stream); invalid/out-of-cap
+`Range` → `RANGE_NOT_SATISFIABLE` (HTTP 416 semantics); upstream Google
+`429`/`5xx`/timeout → normalised upstream error, retryable per FR14 taxonomy
+(adapter-level, bounded — §3.6 streaming rules below still apply).
+
+Response/streaming safety for every preview (all rules mandatory):
+
+- **Validate file access before streaming anything:** ownership + metadata
+  lookup (existing, non-trashed file in an owned account) completes *before*
+  any media/export request to Google; on failure, zero content bytes are sent.
+- **Never trust the file extension** (or file name): `Content-Type` and the
+  preview strategy come from Drive `mimeType` metadata only;
+  `X-Content-Type-Options: nosniff` on every response; inline disposition only
+  for the safe types above, everything else `attachment`.
+- **Sanitise filenames in `Content-Disposition`:** strip CR/LF, quotes,
+  backslashes, path separators, and control characters; cap length; emit a safe
+  ASCII fallback `filename=` plus RFC 5987 `filename*` for Unicode names — a
+  hostile name can never inject headers or suggest a path. If sanitisation
+  leaves the name **empty** (or only dots), the fallback is `download` (plus a
+  safe extension derived from the Drive MIME type when one is known) — the
+  header never carries an empty or `.`/`..` filename.
+- **Byte limits hold even with custom `Range` headers:** the requested range is
+  intersected with the server-side cap for that content type (a `Range` cannot
+  widen the limit), enforced with a limited reader regardless of what the
+  client asks for; exhausted/invalid ranges follow Google `416` semantics.
+- **Client disconnect cancels upstream work:** the browser request context is
+  propagated to the Google media/export call and the copy loop stops on
+  cancellation/write error — an abandoned preview never leaves an orphan
+  server-side download running.
+- **No whole-file buffering:** media and export responses are streamed
+  (bounded copy from the Google response to the client); the only in-memory
+  read is the text preview, capped at cap+1 bytes (§3.6 table).
+- Per-endpoint rate limiting (FR17). Preview does not create selection state (§2).
+
+### 3.7 Endpoint summary (behaviour only; contract in `apiDesign.md`)
+
+`GET /api/v1/accounts/{accountId}/files` · `GET /api/v1/accounts/{accountId}/files/{fileId}` ·
+`GET /api/v1/accounts/{accountId}/search` · `GET /api/v1/accounts/{accountId}/files/{fileId}/preview`
+(all under the `/api/v1/` prefix, D-09; FR3's `.../storage` is separate).
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Empty folder / no search hits | `items: []`, `nextPageToken: null` — UI shows an explicit empty state, not an error. |
+| E2 | Folder changes while paginating (items added/removed by another client) | Google cursor may skip/dup or invalidate → `PAGE_TOKEN_INVALID` → frontend resets to page 1. Browsing is a snapshot-best-effort view; FR6's scanner is the authoritative inventory. |
+| E3 | Tampered, cross-user, cross-account, or cross-operation cursor replay | AES-GCM decryption/AAD or context mismatch (`userId`, operation, account, parent, query, order, page size, expiry) → `PAGE_TOKEN_INVALID`; the embedded Google token is unreadable to clients, and a cursor never works for a different user/operation/context (§3.3). |
+| E4 | Folder deleted/trashed while open, or stale breadcrumb | Metadata/list → not-found → UI pops to nearest surviving breadcrumb and refetches. |
+| E5 | Duplicate names in one folder | Identity is the Drive **ID**, never the name (all selection/migration keys are IDs, FR5); UI shows both rows normally. |
+| E6 | File with multiple parents (search hits, shared items) | `parents[]` returned as-is; location display best-effort (§3.5). FR6/FR8 define the single `source_parent_id` recorded for migration. |
+| E7 | Shortcut to a folder/file | Shown as `SHORTCUT` with badge; not navigated into and not selectable in MVP (D-08) — no silent target substitution. |
+| E8 | Oversized/range-abusing preview request, or client disconnects mid-stream | Caps (§3.6) + rate limits; `Range` is intersected with the cap (never widens it), invalid `Range` follows Google `416` semantics; over-cap media → metadata/download response instead of an unbounded stream. Client disconnect cancels the upstream Google request (§3.6). |
+| E9 | Search text with quotes/backslashes/very long input | Escaped before query construction; length-capped with validation error — never a malformed Google query or injection. |
+| E10 | `pageSize`/`orderBy` abuse (0, negative, 100000, arbitrary string) | ≤0 rejected; >100 clamped to 100; `orderBy` allowlist-rejected (§3.2). |
+| E11 | Item inaccessible to the account (403), trashed item by ID, or shared-removed-between-list-and-preview | Normalised provider errors (FR14 taxonomy): not-found for trashed/gone, permission result for 403 — UI says so plainly; preview never falls back to a public/direct URL. |
+| E12 | Native Workspace file (no `size`, no MD5) | `sizeBytes` absent (not `0` bytes of content); preview via export (§3.6); FR13 verification knows not to expect a checksum. |
+| E13 | Account lost `drive.readonly` scope / `REAUTH_REQUIRED` mid-browse | Listing/search/preview return the account-unusable result (FR2); UI routes to reconnect — already-loaded rows are not treated as live. |
+| E14 | MIME spoofing/confusion (file named `x.pdf` with executable type) | Type/disposition decisions use Drive `mimeType`, never the name; `nosniff` set (§3.6). |
+
+## 5. Acceptance criteria
+
+- [ ] Browsing root + nested folders works Drive-like (breadcrumbs, open,
+      back) at 50/page with load-more cursors; no request ever recursively
+      loads the whole Drive for browsing.
+- [ ] Cursors are AES-256-GCM-encrypted (client cannot read the embedded Google
+      token) and bound to user + operation + account + parent/query/order/page-size:
+      replay across any of those contexts, tampering, or expiry → reset to page 1;
+      a Google-side invalidated token behaves the same.
+- [ ] Concurrency rules hold (User scenarios): stale folder/search responses are
+      ignored after a context change, **Load More** never runs duplicate
+      concurrent page fetches, switching accounts clears results/cursor/selection,
+      and back-navigation refetches page 1 (no stale listing cache).
+- [ ] Search finds items by name in the chosen account only, escapes special
+      characters, and paginates independently of browse cursors.
+- [ ] Preview renders/streams the §3.6 types within caps (incl. Range video),
+      downloads others safely, and exposes no Google token/direct media URL.
+- [ ] Preview streaming rules verified: access validated before first byte,
+      type from Drive MIME (never extension), `Content-Disposition` filename
+      sanitised, byte cap enforced even for custom `Range`, client disconnect
+      cancels the upstream Google request, and media/export are streamed
+      without whole-file buffering.
+- [ ] Preview/open creates **zero** selection state; only FR5 checkboxes do.
+- [ ] Shortcuts render as `SHORTCUT` and are neither navigable nor selectable
+      in MVP; deleted/trashed/inaccessible items produce the §4 results, not
+      crashes or empty-success ambiguity.
+- [ ] Search is name-only with Drive-syntax escaping (`\` then `'`), fixed
+      `name` ordering, and cursors >4,096 chars rejected before decoding.
+- [ ] Direct metadata/preview lookup of a trashed item (`trashed = true`) is
+      rejected as not-found; export requests outside the §3.6 allowlist are
+      rejected pre-upstream; a filename that sanitises to empty falls back to
+      `download` in `Content-Disposition`.
+
+## 6. Deferred to later documents
+
+- Wire shapes, `orderBy` enum, error codes/payloads (`PAGE_TOKEN_INVALID`,
+  `PREVIEW_UNSUPPORTED`, `PREVIEW_TOO_LARGE`, `PREVIEW_EXPORT_UNSUPPORTED`,
+  `RANGE_NOT_SATISFIABLE`, upstream-error mapping) → `apiDesign.md`. (Cursor
+  max length 4,096 chars and the export allowlist are fixed in §3.3/§3.6 above.)
+- Adapter method signatures → FR10-adjacent adapter contract (shared with FR6).
+- Selection checkbox behaviour inside selected folders, dedupe → FR5.
+- Destination-folder browsing (reuse of these endpoints) → future (D-04).
+
+---
+
+*FR4 finalized.*
