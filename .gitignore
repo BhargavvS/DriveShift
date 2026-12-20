@@ -1,0 +1,53 @@
+# ─── Secrets / environment ───
+.env
+.env.*
+!.env.example
+*.local
+
+# ─── Frontend (Next.js / Node) ───
+node_modules/
+.next/
+out/
+dist/
+build/
+.turbo/
+.vercel/
+*.tsbuildinfo
+next-env.d.ts
+
+# ─── Backend (Go) ───
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+
+# ─── Tests / coverage ───
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+
+# ─── Docker / local services ───
+pgdata/
+.docker/
+
+# ─── Logs / temp ───
+*.log
+logs/
+tmp/
+.temp/
+__pycache__/
+*.pyc
+
+# ─── OS / editor ───
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/settings.json
