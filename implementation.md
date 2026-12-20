@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED.** FR2 onward not yet written. |
+| Status | **FR1 Authentication — FINALIZED.** FR2 written — in review. FR3 onward not yet written. |
 
 ---
 
@@ -24,7 +24,7 @@
 | D-03 | **FLATTEN** copies every discovered file to the destination root; no destination folders created. | Folder phase skipped entirely in FLATTEN. |
 | D-04 | **Destination folder selection is a future enhancement.** MVP destination = destination account **root only**. DB keeps a nullable destination-folder column for the future. | No destination-folder browser in MVP. |
 | D-05 | **Google Photos transfer is a future enhancement**, not MVP. | MVP = Google Drive files/folders only. |
-| D-06 | Restricted scopes handled in two tracks: **(1) now** — Google Cloud project in *Testing* mode with test users, role-split scopes (source `drive.readonly`, destination `drive.file` first, fallback full `drive` — proven by Phase-0 spike); **(2) later** — publish + Google verification + security assessment before any public launch. | Multi-day token expiry/reconnect must be handled gracefully from day one. |
+| D-06 | Restricted scopes handled in two tracks: **(1) now** — Google Cloud project in *Testing* mode with test users, **initial** scope sets by connect intent (source intent `drive.readonly`; destination intent `drive.file` **candidate only — NOT finalized until the Phase-0 spike passes, fallback full `drive`**); **(2) later** — publish + Google verification + security assessment before any public launch. Scopes attach to the OAuth authorization itself: **effective permission = scopes actually granted** (union after any upgrade); app source/destination labels are policy checks, not token sandboxing (FR2 §3.2). | Multi-day token expiry/reconnect must be handled gracefully from day one. |
 | D-07 | Google OAuth tokens are **never sent to the client** and never logged. Encrypted at rest, AES-256-GCM with AAD bound to the account. Handwritten note B-FR1 ("send access token to client") is **superseded**. | Frontend only ever holds the DriveShift app session cookie. |
 | D-08 | Defaults assumed (object in review): max retries **5, configurable**; browsing *into* folders always allowed (checkbox = selection, preview ≠ selection); shortcuts/Shared Drives/permission-transfer **deferred** in MVP (shortcuts recorded + reported, not silently copied). | Revisitable per-FR. |
 | D-09 | **All API endpoints are version-prefixed `/api/v1/`** — e.g. `/api/v1/auth/login`, `/api/v1/auth/logout`, `/api/v1/me`, and every future resource (`accounts`, `migrations`, …) continues under the same prefix. Breaking contract changes bump to `/api/v2/`; no unversioned API endpoints. (Only infra probes `/health/*` and `/metrics` live outside the prefix.) | Every FR's endpoint references use the `/api/v1/` prefix. |
@@ -36,7 +36,7 @@
 | Impl FR | Requirement | Handwritten (B) | Typed spec (A) | Status |
 |---|---|---|---|---|
 | FR1 | Authentication | B-FR1 | A FR-01, FR-02 (part) | ✅ **Finalized** |
-| FR2 | Connect multiple Google accounts | B-FR2 | A FR-02, FR-03 | ⏳ Pending |
+| FR2 | Connect multiple Google accounts | B-FR2 | A FR-02, FR-03 | ✅ Written — in review |
 | FR3 | Storage analysis | B-FR3 | A FR-10 (part), §6.4 | ⏳ Pending |
 | FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ⏳ Pending |
 | FR5 | Selection semantics | B-FR6 cases | A FR-07 | ⏳ Pending |
@@ -109,7 +109,7 @@ sequenceDiagram
     participant G as Google OAuth / userinfo
     participant DB as PostgreSQL
     U->>API: GET /api/v1/auth/login?returnTo=<allowlisted path>
-    API->>DB: store state (+PKCE verifier, nonce, user-bind, expiry 10 min)
+    API->>DB: store state (+PKCE verifier, nonce, expiry 10 min; user-bind = NULL for sign-in)
     API-->>U: 302 → accounts.google.com (openid email profile, S256)
     U->>G: user consents
     G-->>API: GET /api/v1/auth/google/callback?code&state
@@ -127,7 +127,12 @@ Steps and rules:
 
 1. **Start:** API generates `state` (≥32 random bytes), PKCE `code_verifier` +
    `S256` challenge, and `nonce` (for id_token replay protection). All three are
-   stored server-side keyed by `state`, expiry **10 minutes**, single-use.
+   stored server-side keyed by `state`, expiry **10 minutes**, single-use. The
+   shared OAuth-state record also has a `user-bind` field, but for **normal
+   sign-in it is NULL** — there is no previously authenticated user to bind to.
+   The nullable field is retained so the same state infrastructure can be reused
+   for authenticated operations (FR2 account connection/linking), where
+   user-binding **is** required and enforced.
    `returnTo` is accepted only if it is a relative path on an allowlist
    (default `/`); arbitrary absolute URLs are rejected to prevent open redirects.
 2. **Google consent:** scopes `openid email profile` only — *no Drive scopes and
@@ -140,9 +145,18 @@ Steps and rules:
    **`sub`** claim as the user key — never email alone (emails change and can be
    re-issued). If an `id_token` is used instead, verify issuer, audience (= our
    client ID), expiry, and `nonce`.
-5. **Upsert user** by `(provider='GOOGLE', provider_subject)`: create on first
-   sign-in; on later sign-ins update `email`/`display_name` only. A `DISABLED`
-   user (status column) gets no session.
+5. **Upsert user** by `(provider='GOOGLE', provider_subject)`:
+   - **One Google sign-in identity maps to exactly one DriveShift user.** The
+     `(provider, provider_subject)` pair is the unique key of the app user.
+   - **Repeated sign-ins with the same Google identity reuse the existing
+     user** (update `email`/`display_name` only); they never create a second
+     DriveShift user.
+   - **Email changes do not create another user** — matching is by stable
+     `sub`, so a changed email simply updates the same row (E6).
+   - **Connecting a Google Drive account (FR2) neither creates nor changes the
+     authenticated DriveShift user.** Drive connections are credentials owned
+     by the currently signed-in user; they are not sign-in identities.
+   A `DISABLED` user (status column) gets no session.
 6. **Session issue:** generate opaque session token (≥32 random bytes, prefixed
    e.g. `ds_sess_`), store only its **SHA-256 hash** server-side with
    `created_at`, idle expiry **24 h** (sliding), absolute expiry **7 days**.
@@ -151,14 +165,36 @@ Steps and rules:
    an explicit env flag only). Rotate (new token + invalidate old) after sign-in
    to prevent session fixation, and on sensitive actions (connect/disconnect
    account, approve cleanup — FR2/FR15).
-7. **Every request:** auth middleware loads the session by token hash, checks
-   idle/absolute expiry and user status, slides idle expiry, injects `user_id`.
+   **Throttled activity writes:** do **not** update `last_activity_at`/idle
+   expiry in PostgreSQL on every request — polling/browse endpoints would turn
+   reads into constant writes. Persist the slide **at most once per 5 minutes
+   per session** (write only if the stored activity timestamp is ≥5 min old;
+   the next request after that writes once and resets the window). The absolute
+   expiry never slides.
+7. **Every request:** auth middleware loads the session by token hash and
+   **checks idle/absolute expiry and user status on every request** (expiry
+   enforcement is never throttled), slides idle expiry subject to the 5-minute
+   write throttle in step 6, and injects `user_id`.
    No/invalid/expired session → `401`. Handler scoping: all account/migration/
    preview queries filter by `user_id`; an ID belonging to another user → `404`
    (not `403`, to avoid ID enumeration — final codes fixed in `apiDesign.md`).
 8. **Bootstrap:** frontend calls `GET /api/v1/me` on load; `401` → show sign-in screen.
 9. **Callback replay / double-submit protection:** code and state are both
    single-use; a second identical callback fails at state validation.
+10. **CSRF protection (defence in depth — `SameSite=Lax` alone is NOT complete
+    CSRF protection):**
+    - **Validate `Origin` on every state-changing request**
+      (`POST`/`PUT`/`PATCH`/`DELETE`): the `Origin` header must be present and
+      exactly match an allowlisted frontend origin for the environment;
+      **unexpected origins are rejected before the handler runs** (exact status
+      code in `apiDesign.md`). Safe methods (`GET`/`HEAD`/`OPTIONS`) are exempt.
+    - Cookie hardening backs this up, never replaces it: `HttpOnly`,
+      `SameSite=Lax`, `Secure` in production (step 6).
+    - **OAuth callbacks are protected by the one-time `state` parameter**
+      (unpredictable, purpose-bound, 10-minute expiry, consumed on first use —
+      steps 1/3), so a forged cross-site callback cannot complete a flow.
+      For FR2's authenticated connect flow, `state` additionally binds the
+      initiating user/session.
 
 ### 3.3 Logout
 
@@ -166,8 +202,8 @@ Steps and rules:
 devices/tabs using that token lose access), clears the cookie, returns `204`.
 Logout does **not** disconnect connected Drive accounts and does **not** revoke
 Google tokens — that is FR2's separate, explicit disconnect action. Logout is a
-POST (not GET) and CSRF-protected like all state-changing calls (SameSite cookie
-+ state/origin check per `apiDesign.md`).
+POST (not GET) and CSRF-protected like all state-changing calls (Origin
+validation + `SameSite` cookie per §3.2 rule 10; exact errors in `apiDesign.md`).
 
 ### 3.4 OAuth client setup (environment)
 
@@ -199,7 +235,8 @@ POST (not GET) and CSRF-protected like all state-changing calls (SameSite cookie
 | E11 | Multiple tabs/devices | Independent sessions allowed; logout in one kills only that session. "Log out everywhere" = future enhancement. |
 | E12 | Clock skew on token/JWT expiry checks | Small leeway (≤60 s) when validating expiry; idle/absolute session expiry is server-clock only. |
 | E13 | Local dev over plain HTTP | `Secure` cookie flag from env; default secure in every non-dev profile; never downgrade silently in production config. |
-| E14 | Sign-in account ≠ connected Drive accounts | By design (§1). Connecting the *same* Google identity later (FR2) reuses the subject match — no duplicate user, token stored under that user. |
+| E14 | Sign-in identity differs from connected Drive accounts | By design (§1): e.g. sign in with Google A → `USER001`; connect B (source) and C (destination) — both connected accounts belong to `USER001`. Another DriveShift user signing in with Google D may connect the **same Google B** and gets a **separate** connected-account row under their user (FR2 §3.4). **Connecting a Google Drive account associates its credentials with the currently authenticated DriveShift user; it does not create another DriveShift user or change the authenticated identity.** |
+| E15 | Cross-site forged state-changing request carrying the session cookie | Rejected by Origin validation (§3.2 rule 10) before the handler — `SameSite=Lax` is only a backstop. Forged OAuth callback is rejected by one-time `state` validation. |
 
 ## 5. Acceptance criteria
 
@@ -214,6 +251,15 @@ POST (not GET) and CSRF-protected like all state-changing calls (SameSite cookie
 - [ ] Logout immediately invalidates the session (next call → `401`) while
       connected Drive accounts remain intact.
 - [ ] Another user's resource ID (account/migration) returns `404`, not data.
+- [ ] Repeated sign-ins with the same Google `sub` (including after an email
+      change) reuse one DriveShift user; connecting Drive accounts never
+      creates/changes the authenticated user (E14 scenario), and the same Google
+      account connected by a second DriveShift user gets its own FR2 row.
+- [ ] Session activity writes are throttled: a burst of polling requests within
+      5 minutes causes at most one session-row update, while an expired session
+      is still rejected on the very next request.
+- [ ] A state-changing request with a missing/unexpected `Origin` is rejected
+      before its handler; forged/replayed OAuth callbacks fail state validation.
 
 ## 6. Deferred to later documents
 
@@ -225,4 +271,336 @@ POST (not GET) and CSRF-protected like all state-changing calls (SameSite cookie
 
 ---
 
-*FR1 finalized. Next: FR2 — Connect multiple Google accounts.*
+*FR1 finalized.*
+
+---
+---
+
+# FR2 — Connect multiple Google accounts
+
+**Traces to:** B-FR2 (connect complete accounts via OAuth 2.0, encrypt both tokens
+in PostgreSQL, refresh on expiry, AES-256-GCM + AAD bound to user), B-frontend
+("add more accounts", "account already exists"), A FR-02/FR-03.
+**Depends on:** FR1 (authenticated DriveShift user; state bound to that user).
+**Needed by:** FR3–FR15 (every Drive operation acts as a connected account).
+
+## 1. Requirement
+
+One DriveShift user can connect **multiple Google identities** and later pick any
+of them as a migration's source or destination. Connections are long-lived
+(worker runs unattended after the browser closes), so each connection stores
+Google credentials encrypted server-side and refreshes access tokens itself.
+No Google token ever reaches the browser (D-07).
+
+## 2. Corrections / refinements to B-FR2 (decided)
+
+| B-FR2 says | We implement | Why |
+|---|---|---|
+| "We connect complete accounts… we use OAuth 2.0… encrypt both tokens and store in PostgreSQL" | ✅ Kept, plus **initial scope sets by connect intent** (§3.2): source intent requests read-only Drive scope; destination intent requests the write scope the Phase-0 spike proves. Scopes belong to the OAuth authorization, so **effective permission always = scopes actually granted** (union after upgrades) — the app's source/destination label does not sandbox a token. | Least privilege *at connect time* (a source-intent token starts read-only), and an honest verification/security story (D-06). |
+| "When the access token expires we take the refresh token & receive the new access token" | ✅ Kept, done centrally by a shared credential service (§3.5) with single-flight refresh per account. | API and worker must refresh identically and must not stampede Google with parallel refreshes. |
+| AES-256-GCM "using Associated Data (AAD) to bind a Google token to a specific userId" | ✅ Kept and strengthened: AAD = `driveShift:v1:<user_id>:<account_id>` for every encrypted token. | Ciphertext copied to another user/account row (DB tamper/migration bug) fails decryption instead of silently working. |
+| (Frontend) "If account already exists (return account exists)" | ✅ Kept, scoped per DriveShift user: reconnecting the same Google identity **for the same user** updates that user's row and reports "account exists — reconnected". Uniqueness is **`UNIQUE(user_id, provider, provider_subject)`** — the same Google account connected by two DriveShift users creates two independent rows (§3.4). | No duplicate rows/cards for one user; different DriveShift users never share/overwrite each other's tokens. |
+
+## 3. How it is implemented
+
+### 3.1 Components
+
+- **Next.js accounts page** — list of connected accounts ("add more accounts"
+  button per B), per-account status/role badges, connect/reconnect, validate,
+  disconnect actions. The page never receives tokens — only safe metadata.
+- **Go API** — connect start/callback, account list/get/validate/disconnect.
+- **Credential service** (shared Go package used by API *and* worker) —
+  decrypt-on-demand, access-token refresh, encrypt-on-store. The Google Drive
+  adapter (FR4+) only ever asks this service for a currently-valid access token;
+  it never handles refresh tokens or raw client secrets.
+- **PostgreSQL** — one row per (**DriveShift user × Google identity**)
+  connection; the same Google account connected by two DriveShift users is two
+  independent rows with independent tokens (schema in `databaseDesign.md`):
+  owner user, provider subject, email/display name,
+  encrypted access + refresh tokens, token expiry, granted scopes, status,
+  last-refresh/last-validated timestamps.
+
+### 3.2 Scopes: connect intent vs granted authorization (D-06, spike-gated)
+
+**Key distinction.** Google OAuth scopes are granted to an **OAuth authorization
+(the token)**, not to our app's "source"/"destination" labels. The role chosen
+in our UI is only a *connect intent* that decides which scopes we **initially
+request**. From then on:
+
+- **Effective permission = the scopes actually granted to that authorization**
+  (stored per account row from the token response). After a scope upgrade the
+  granted set is the **union** of old + new scopes — e.g. an identity first
+  connected with source intent (`drive.readonly`) and later upgraded with
+  destination intent **no longer has a read-only token**; its effective
+  permission now includes the write scope too. Docs/UI must never describe an
+  upgraded token as "read-only source token".
+- **`canSource` / `canDestination` are application-level policy checks**
+  computed from granted scopes (`canSource = has(drive.readonly) ∨ has(drive)`;
+  `canDestination = has(<destination scope>) ∨ has(drive)`). They are **not a
+  security boundary of the token itself**: while our server holds a token it
+  could technically exercise any granted scope. Our controls are therefore:
+  tokens stay server-side only (D-07), each code path uses only the capability
+  the current job role needs, and least-privilege *initial* scope requests keep
+  most connections narrow.
+
+Initial scope sets by connect intent (server-config, spike-gated — §3.2 gate):
+
+| Connect intent (app label) | Scopes initially requested | Effective permission at that point |
+|---|---|---|
+| Sign-in (FR1, identity only) | `openid email profile` | No Drive access (not a Drive connection) |
+| **Source intent** | `openid email profile` + `https://www.googleapis.com/auth/drive.readonly` | Read-only Drive access: browse/list/search/preview (FR4), preflight reads (FR9) |
+| **Destination intent** | `openid email profile` + **candidate** `https://www.googleapis.com/auth/drive.file` — **not finalized**; fallback `https://www.googleapis.com/auth/drive` | *If* `drive.file` proves sufficient: create/manage only files this app creates/copies (dest-root create/copy + verify, FR11–FR13); **not** unrestricted access to pre-existing destination files/folders |
+
+**Destination-scope decision gate (Phase-0 spike — blocks finalizing this scope):**
+`drive.file` only covers files the app itself created/opened, so sufficiency
+must be *proven*, including the cross-account copy under the chosen scope:
+
+| # | Spike scenario (as destination Account B) | `drive.file` expected | Action if it fails |
+|---|---|---|---|
+| S1 | Create a folder at B's root with `appProperties` markers | Should pass (app-created) | Fall back to full `drive` |
+| S2 | `files.copy` a source file **shared with B** (D-01) into B's root / into an app-created folder | Must prove — **unverified until spiked** | Fall back to full `drive` |
+| S3 | `files.get` + `appProperties` search to verify/recover S1/S2 items | Must prove (FR13/FR14 recovery depends on it) | Fall back to full `drive` |
+| S4 | Copy into a **pre-existing** B folder the user made in Drive UI (e.g. "Migrated Files") — not app-created | **Expected to fail under `drive.file`** (proves the limitation) | N/A for MVP (root-only, D-04). The future destination-folder feature must re-decide: upgrade destination intent to full `drive`, or a picker-granted-access design — never assume `drive.file` covers it. |
+| S5 | Repeat S1–S3 with full `drive` | Should pass | If S5 also fails, approach-1 copy model itself is revisited |
+
+Decision rule: MVP may adopt `drive.file` **only if S1–S3 pass**; otherwise the
+destination intent requests full `drive`. Scope sets live in server config
+(`GOOGLE_SOURCE_SCOPES`, `GOOGLE_DESTINATION_SCOPES`) so the outcome is a config
+change, not a redesign. The same identity wanted in both roles (A→B today, B→A
+tomorrow) is a **scope upgrade** on the same row: reconnect with the other
+intent's scopes + `include_granted_scopes=true`; granted scopes union in the
+token response and become the row's effective permission (both capability
+checks may then be true).
+
+### 3.3 Connect flow
+
+```mermaid
+sequenceDiagram
+    participant U as Browser (Next.js accounts page)
+    participant API as Go API
+    participant G as Google OAuth / userinfo
+    participant DB as PostgreSQL
+    U->>API: POST /api/v1/accounts/google/connect {role, returnTo, reconnectAccountId?, forceConsent?}
+    API->>DB: store CONNECT state bound to (user_id, session, role), PKCE, 10 min
+    API-->>U: 302 → Google (offline, intent scopes, include_granted_scopes, prompt=consent ONLY if needed (rule 2 below))
+    U->>G: user picks Google account & consents
+    G-->>API: GET /api/v1/accounts/google/callback?code&state
+    API->>DB: validate + consume state; check state.user_id == session user
+    API->>G: exchange code (server-side) → access + refresh tokens, granted scopes
+    API->>G: userinfo → provider subject (sub), email, name
+    API->>DB: upsert account (§3.4), encrypt tokens (AES-256-GCM, AAD=user+account)
+    API-->>U: 302 → returnTo (accounts page shows new/updated card)
+```
+
+1. **Start — `POST /api/v1/accounts/google/connect`** (session required; body:
+   `{role: "source"|"destination", returnTo?, reconnectAccountId?, forceConsent?}`).
+   Initiating a connection **creates server-side state** and starts an
+   authorization flow, so it is a POST, not a GET. The server stores the
+   `state`+PKCE record (purpose `CONNECT`, `user_id`, session id, requested
+   intent, 10-minute single-use expiry — same hardening as FR1 §3.2) and
+   responds with a redirect to Google; the frontend triggers this as a
+   top-level browser navigation/form submit, not an XHR `fetch` (exact response
+   mechanics in `apiDesign.md`).
+2. **Google consent:** `access_type=offline` (required to receive a refresh
+   token), scopes for the requested intent (§3.2),
+   `include_granted_scopes=true` (upgrades keep previously granted scopes).
+   **`prompt=consent` is conditional, not automatic** — forcing Google's consent
+   screen on every reconnect is needless friction, and without it Google may
+   simply omit a new refresh token (handled by E4). Add `prompt=consent` only
+   when we actually need Google to (re)issue authorization:
+
+   | Situation | `prompt=consent`? |
+   |---|---|
+   | First-ever connection of this identity **for this user** (no stored refresh token can exist yet) | ✅ Yes — a refresh token must be issued |
+   | Scope upgrade (requested scopes exceed the reconnecting row's granted scopes) | ✅ Yes — new grant must be approved |
+   | Reconnect because the row is `REAUTH_REQUIRED` (refresh rejected/missing) | ✅ Yes — a fresh refresh token is the point |
+   | User explicitly chose "approve access again" (`forceConsent=true`) | ✅ Yes |
+   | Routine reconnect, same scopes, stored refresh token present | ❌ Omit — no forced consent screen; if Google returns no new refresh token we keep the stored one (E4) |
+3. **Callback:** validate+consume state; **state's `user_id` must equal the
+   current session user** — a connect flow started by user U cannot complete
+   under user V's session. Exchange the code server-side; fetch `userinfo`.
+4. **Persist** per §3.4, then redirect to the allowlisted `returnTo`
+   (default `/accounts`). The frontend re-fetches the account list; no token,
+   code, or scope detail beyond safe metadata is ever sent to it.
+
+### 3.4 Account identity & upsert rules
+
+- Keyed **per DriveShift user**: `UNIQUE(user_id, provider, provider_subject)`
+  — **never by email** (emails change; subjects don't). The same Google account
+  connected by two DriveShift users therefore gets **two independent rows**
+  (separate authorizations, tokens, scopes, status). This supersedes typed
+  spec A's global-unique suggestion; `databaseDesign.md` must use the composite.
+- **First connect for this user:** generate the account UUID first, then encrypt
+  tokens with AAD bound to `(user_id, account_id)`; insert a row owned by the
+  current user.
+- **Same identity, same user (reconnect/upgrade):** update **only that user's
+  row** — email/display name, granted scopes (union = new effective permission,
+  §3.2), encrypted tokens, expiry, status → `ACTIVE`, `last_token_refresh_at` —
+  and surface "account exists — reconnected" to the UI (B-frontend). Empty
+  refresh token in the response **must not** overwrite the stored one (E4).
+- **Same identity, different DriveShift user:** create that user's **own** row
+  from their own authorization; never read, reuse, or overwrite the other
+  user's row/tokens. Example:
+
+  | connected_accounts.id | user_id | provider | provider_subject | email |
+  |---|---|---|---|---|
+  | ACC001 | USER001 | GOOGLE | `google_sub_123` | user@gmail.com |
+  | ACC002 | USER002 | GOOGLE | `google_sub_123` | user@gmail.com |
+
+  (Rows are DB-independent; note a provider-side revocation by the Google user
+  could still kill both grants at Google — status is then learned per row on
+  next refresh/validate.)
+- **New row for this user, no refresh token returned:** do not store a
+  half-usable account; return a "reconnect and approve access" result (retry
+  with `forceConsent=true`, §3.3 rule 2). Existing row + omitted refresh token
+  is the E4 keep-stored-token case instead.
+
+### 3.5 Token lifecycle (credential service)
+
+- **On use:** Drive adapter requests a valid access token for an account.
+  If `token_expires_at` is safely in the future → decrypt + return.
+  If expired/expiring (<60 s leeway) → refresh with the stored refresh token,
+  encrypt + persist the new access token/expiry, update
+  `last_token_refresh_at`, return it.
+- **Single-flight per account:** concurrent API/worker refreshes for the same
+  account serialize (in-process mutex + DB row lock/CAS on
+  `lease_version`-style update in `databaseDesign.md`) so Google sees one
+  refresh, and a rotated token is never clobbered by a stale writer.
+- **Refresh rejected (`invalid_grant` — revoked, password changed, or Testing-mode
+  ~7-day expiry, D-06):** mark account `REAUTH_REQUIRED`; callers surface
+  "reconnect this account" (FR16). Never retry-loop a dead refresh token.
+- **Decryption failure (wrong key/AAD — tampered or migrated ciphertext):**
+  treat as `REAUTH_REQUIRED`, alert via logs/metrics (FR17), **never** fall
+  back to plaintext or to another row's token.
+
+Persisted `status` vocabulary (MVP; `databaseDesign.md` finalises columns):
+
+| Status | Meaning | Set when |
+|---|---|---|
+| `ACTIVE` | Refresh token believed valid; role usability is then decided by the capability checks over granted scopes (§3.2) | Connect, reconnect, successful validate/refresh |
+| `REAUTH_REQUIRED` | No usable refresh path (rejected/empty/decrypt-failed) | Refresh `invalid_grant`, decryption failure |
+| `DISCONNECTED` | User disconnected; tokens cleared (§3.7) | Disconnect action |
+
+Access-token expiry alone does **not** change persisted status — refresh is
+transparent on next use. (Typed spec A also listed `EXPIRED`/`REVOKED`; MVP
+collapses them into the table above — flagged for `databaseDesign.md` review.)
+
+### 3.6 List / get / validate a connection
+
+- `GET /api/v1/accounts` — caller's accounts only, safe metadata: internal UUID,
+  email, display name, provider, status, **derived capabilities**
+  (`canSource`/`canDestination`), granted scopes, `lastValidatedAt`,
+  `lastTokenRefreshAt`. Frontend sends these **UUIDs** (never emails) when
+  creating migrations (FR9).
+- `GET /api/v1/accounts/{accountId}` — same shape for one owned account;
+  another user's ID → `404` (FR1 rule).
+- `POST /api/v1/accounts/{accountId}/validate` — server-side health check:
+  ensure a valid access token (refreshing if needed), then a minimal Drive call
+  (`about.get` for user/storage, FR3). Success → `ACTIVE` +
+  `last_validated_at`. Refresh failure → `REAUTH_REQUIRED` with a user-actionable
+  "reconnect" result. Validate never returns tokens.
+
+### 3.7 Disconnect
+
+`DELETE /api/v1/accounts/{accountId}` (contract in `apiDesign.md`), session +
+ownership required, explicit confirm from the UI:
+
+1. **Active-migration guard:** if any non-terminal migration references this
+   account (as source or destination), reject and tell the user to finish,
+   pause, or cancel those jobs first. Terminal history does not block.
+2. **Revoke at Google (best effort):** call Google's token-revoke endpoint with
+   the refresh (or access) token. Failure (e.g. offline) does not block step 3;
+   it is logged.
+3. **Soft-disconnect locally:** clear both encrypted tokens + expiry, set
+   `DISCONNECTED`. The row is kept (migration history/FKs stay intact; the
+   account disappears from pickers and cannot be used for new jobs).
+   Reconnecting the same identity later reactivates this same row/UUID (§3.4).
+4. Disconnecting is **not** FR1 logout and does not affect the session or other
+   accounts.
+
+### 3.8 Using accounts as source/destination (validation seam)
+
+FR9 (migration creation) enforces, using FR2 data: both accounts exist, belong
+to the caller, are `ACTIVE`, pass the required **application-level** capability
+check (`canSource` / `canDestination`, computed from granted scopes — §3.2;
+these checks are our policy layer, not a token-level sandbox), and are
+**different Google identities** (different provider subjects). FR2's job ends at
+providing trustworthy status/capability/email (the email is also what the user
+shares source items *with*, per D-01).
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Same Google identity connected twice by same user | Single row updated; UI told "account exists — reconnected" (B). No duplicate card. |
+| E2 | Same Google identity connected by a different DriveShift user | Independent row created for that user from their own authorization (§3.4 example); neither user's row/tokens affect the other. |
+| E3 | User denies consent, or picks no account | No row created/changed; state expires. Distinct error page/route, no partial account. |
+| E4 | Google omits `refresh_token` (possible when `prompt=consent` was not sent) | Existing row: keep stored refresh token, update access token/scopes only. New row for this user: no usable credential → fail with "reconnect and approve access", i.e. retry start with `forceConsent=true` (§3.3). |
+| E5 | Granted scopes ⊂ requested (user/admin unchecked a scope, Workspace policy) | Store *actual* granted scopes; capability flags reflect reality; if the requested role's capability is still missing, account is saved but shown unusable for that role with a reconnect message — never silently "ACTIVE for destination" without write scope. |
+| E6 | Refresh token revoked / Testing-mode 7-day expiry | Next use or validate → `REAUTH_REQUIRED`; UI prompts reconnect; running migrations needing that account → `ACTION_REQUIRED` path (FR14/FR16), not blind retries. |
+| E7 | Many concurrent refreshes (worker parallelism) | Single-flight per account (§3.5); one Google refresh, consistent stored token. |
+| E8 | Encryption key missing/wrong, or ciphertext moved between rows | Decrypt fails (GCM auth / AAD mismatch) → `REAUTH_REQUIRED` + alert; fail closed, no plaintext fallback. |
+| E9 | Email changes on the Google account | Matched by `sub`; email/display name updated on reconnect/validate. |
+| E10 | Disconnect while migrations are queued/running on that account | Blocked (§3.7.1) until jobs finish/cancel. |
+| E11 | Google revoke call fails during disconnect | Local disconnect still completes (tokens cleared); failure logged. |
+| E12 | Disconnect called twice / on already-disconnected account | Idempotent: `DISCONNECTED` stays, tokens already empty, success response. |
+| E13 | Connect flow started, then session expires (or different user signs in) | Callback state binds `(user_id, session)` → mismatch fails closed; user signs in and restarts connect. |
+| E14 | Callback replayed (double submit, back-button) | State consumed on first callback → replay fails; account from the first success remains. |
+| E15 | Account used in opposite role later | Capability check fails → guided scope-upgrade reconnect (§3.2), same row/UUID. After upgrade the **union** is effective: both capability checks may pass and the token is no longer read-only — never describe it as an independently read-only token. |
+| E17 | Destination scope `drive.file` cannot access a pre-existing destination folder (spike S4) | Expected limitation, contained by MVP root-only destinations (D-04). Future destination-folder selection must first re-decide scope (full `drive` upgrade or picker-granted access) — see §3.2 gate. |
+| E16 | `userinfo`/token exchange succeeds but Drive validate fails (scope/policy) | Account saved with actual scopes/status from §3.6; UI shows the specific problem; no fake "ready" state. |
+
+## 5. Acceptance criteria
+
+- [ ] A signed-in user can connect ≥2 Google accounts; both appear on the
+      accounts page with email, status, and source/destination capability.
+- [ ] Reconnecting an existing identity (same user) updates only that user's row
+      and reports "account exists"; the same Google identity connected by a
+      second DriveShift user creates a separate row with its own tokens
+      (§3.4 example), and neither row overwrites the other.
+- [ ] Connect initiation is `POST /api/v1/accounts/google/connect` (creates
+      server-side state, redirects to Google); the callback remains
+      `GET /api/v1/accounts/google/callback`.
+- [ ] `prompt=consent` is sent only for first-connect-for-user, scope upgrades,
+      `REAUTH_REQUIRED` reconnects, or explicit `forceConsent` — a routine
+      same-scope reconnect with a stored refresh token does not force it
+      (asserted on the generated authorization URL in tests).
+- [ ] Capability semantics are honest: a source-intent account upgraded to
+      destination intent shows granted scopes as the union (write included) and
+      both capability checks true; no surface calls it "read-only" afterwards.
+- [ ] Destination scope is marked finalized **only after** spike S1–S3 pass
+      under it (§3.2 gate); S4's pre-existing-folder limitation under
+      `drive.file` is documented, not assumed away.
+- [ ] No access/refresh token, client secret, or auth code appears in any API
+      response or log; DB holds only AES-256-GCM ciphertext (verified by
+      inspection + a tamper test: flipping ciphertext bytes → `REAUTH_REQUIRED`).
+- [ ] After forcing access-token expiry, the next Drive call transparently
+      refreshes and succeeds; after simulating `invalid_grant`, the account
+      shows `REAUTH_REQUIRED` and no retry loop occurs.
+- [ ] Validate reports truthfully for healthy, expired-refreshable, and
+      revoked accounts.
+- [ ] Disconnect is blocked during active migrations, succeeds after they
+      finish, clears tokens, and the account can no longer be picked for a new
+      migration; reconnect reactivates the same UUID.
+- [ ] A destination-only-scope account cannot be selected as source (and vice
+      versa) at migration creation; the UI offers the upgrade-reconnect path.
+
+## 6. Deferred to later documents
+
+- `connected_accounts` columns/constraints — including
+  `UNIQUE(user_id, provider, provider_subject)` (supersedes A's global unique),
+  final status vocabulary, encryption-key versioning/rotation storage →
+  `databaseDesign.md`.
+- Exact endpoints, payloads, status codes → `apiDesign.md`
+  (`POST /api/v1/accounts/google/connect`,
+  `GET /api/v1/accounts/google/callback`, `GET /api/v1/accounts`,
+  `GET /api/v1/accounts/{accountId}`,
+  `POST /api/v1/accounts/{accountId}/validate`,
+  `DELETE /api/v1/accounts/{accountId}`).
+- Automatic sharing of source items with the destination account (vs manual
+  share in MVP, D-01), per-user account caps, token-key rotation procedure →
+  future enhancements (spike/FR9/FR17).
+
+---
+
+*FR2 written — in review. Next on approval: FR3 — Storage analysis.*
