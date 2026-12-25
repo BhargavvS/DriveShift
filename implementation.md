@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4 — FINALIZED** (incl. review corrections). **FR5 — FINALIZED. FR6 — FINALIZED.** FR7 written — in review. FR8 onward not yet written. |
+| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4/F5/FR6/FR7 — FINALIZED** (incl. review corrections). FR8 written — in review. FR9 onward not yet written. |
 
 ---
 
@@ -22,7 +22,7 @@
 | D-01 | Copy model = **approach 1**: user shares selected source items with the destination account; worker calls `files.create`/`files.copy` **authenticated as destination**, server-to-server with Google. File bytes never pass through DriveShift. | Destination must actually have access to source items; preflight verifies this; inaccessible items = reported failure, never fake success. Google tokens are only ever sent **worker/API → Google**, never to the browser. |
 | D-02 | **PRESERVE** recreates the full path from My Drive root for individually selected files (structural ancestor folders). | Scanner must walk *up* a selected file's parent chain as well as *down* selected folders. |
 | D-03 | **FLATTEN** copies every discovered file to the destination root; no destination folders created. | Folder phase skipped entirely in FLATTEN. |
-| D-04 | **Destination folder selection is a future enhancement.** MVP destination = destination account **root only**. DB keeps a nullable destination-folder column for the future. | No destination-folder browser in MVP. |
+| D-04 | **Destination folder selection is a future enhancement.** MVP destination = destination account **root only**, stored as the destination account's **concrete root folder ID** (resolved server-side via `about.get` `rootFolderId`, never NULL/sentinel) in the destination-folder/parent columns — the future chosen folder will simply replace that value. | No destination-folder browser in MVP; workers compare concrete parent IDs, no NULL-root branching. |
 | D-05 | **Google Photos transfer is a future enhancement**, not MVP. | MVP = Google Drive files/folders only. |
 | D-06 | Restricted scopes handled in two tracks: **(1) now** — Google Cloud project in *Testing* mode with test users, **initial** scope sets by connect intent (source intent `drive.readonly`; destination intent `drive.file` **candidate only — NOT finalized until the Phase-0 spike passes, fallback full `drive`**); **(2) later** — publish + Google verification + security assessment before any public launch. Scopes attach to the OAuth authorization itself: **effective permission = scopes actually granted** (union after any upgrade); app source/destination labels are policy checks, not token sandboxing (FR2 §3.2). | Multi-day token expiry/reconnect must be handled gracefully from day one. |
 | D-07 | Google OAuth tokens are **never sent to the client** and never logged. Encrypted at rest, AES-256-GCM with AAD bound to the account. Handwritten note B-FR1 ("send access token to client") is **superseded**. | Frontend only ever holds the DriveShift app session cookie. |
@@ -42,8 +42,8 @@
 | FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ✅ **Finalized** |
 | FR5 | Selection semantics | B-FR6 cases | A FR-07 | ✅ **Finalized** |
 | FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ✅ **Finalized** |
-| FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ✅ Written — in review |
-| FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ⏳ Pending |
+| FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ✅ **Finalized** |
+| FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ✅ Written — in review |
 | FR9 | Migration creation + preflight | — | A FR-10 | ⏳ Pending |
 | FR10 | Background processing (outbox, RabbitMQ, worker) | B-FR10 | A FR-18, FR-19 | ⏳ Pending |
 | FR11 | Folder creation phase + barrier (PRESERVE) | B-FR11 (1) | A FR-12, FR-13 | ⏳ Pending |
@@ -1285,15 +1285,22 @@ mid-scan and must never hold a huge Drive tree in memory.
 
 ### 3.2 Initialisation (roots → tasks + selected rows)
 
-In one transaction when the worker first claims the migration (FR10):
+In one transaction when the worker first claims the migration (FR10). First the
+scanner resolves the **source root ID** (`source_root_id` value) once via
+`about.get` `rootFolderId` as the source account: **top-level items store that
+concrete ID in `source_parent_id` (never NULL)** — if Drive omits `parents` for
+a My Drive root child, it is normalised to the source root ID. Then:
 
 1. For each normalised **selected folder** (FR5 §3.2): manifest row
-   (`SELECTED`, depth 0) + a scan task for that folder.
+   (`SELECTED`, depth 0, `source_parent_id` = real parent or source root ID) +
+   a scan task for that folder.
 2. For each **selected file**: manifest row (`SELECTED`) with its real
-   `source_parent_id`. In **PRESERVE mode only**, also walk its parent chain
-   *upward* (`files.get` on `parents[0]`, repeatedly to root — collecting
-   folders root-first, then inserting them as `STRUCTURAL` rows with correct
-   `parent_item_id` chain and depths, the file last). Depth cap 100 and cycle
+   `source_parent_id` (source root ID if it sits at root). In **PRESERVE mode
+   only**, also walk its parent chain *upward* (`files.get` on `parents[0]`,
+   repeatedly until the parent **is the source root ID** — collecting folders
+   root-first, then inserting them as `STRUCTURAL` rows with correct
+   `parent_item_id` chain and depths, the topmost structural row's
+   `source_parent_id` = source root ID, the file last). Depth cap 100 and cycle
    detection (visited source IDs) guard pathological graphs; a broken chain
    (deleted/inaccessible ancestor) fails that file's path resolution (E6) —
    FLATTEN needs no chain and is unaffected.
@@ -1354,9 +1361,12 @@ last committed page token.
   `Σ source_size_bytes` over the manifest feeds FR9's advisory estimate (FR3
   caveat: native files contribute 0/absent, so it is a lower bound).
 - **Parent pointers:** `source_parent_id` = Drive's first listed parent
-  (files can have several — E4); `parent_item_id` links the manifest row of
+  (files can have several — E4), normalised to the concrete **source root ID**
+  for top-level items (never NULL); `parent_item_id` links the manifest row of
   that parent when it is in the manifest (BFS guarantees parents processed
-  before children for folder descendants).
+  before children for folder descendants; root-level rows have no manifest
+  parent, so `parent_item_id` is NULL while `source_parent_id` carries the
+  root ID).
 
 ## 4. Edge cases
 
@@ -1403,3 +1413,149 @@ last committed page token.
 ---
 
 *FR6 finalized.*
+
+---
+---
+
+# FR7 — Destination selection (MVP: account + root)
+
+**Traces to:** B-FR8 (user selects destination mail from connected accounts;
+frontend sends source/destination account IDs), A FR-08 (destination folder —
+**deferred**, D-04), A FR-03 (account choice rules).
+**Depends on:** FR2 (accounts, capabilities, statuses), FR3 (free-space display).
+**Needed by:** FR8 (placement resolves parents against the destination root),
+FR9 (creation payload + preflight).
+
+## 1. Requirement
+
+The user picks **which connected account receives the migration**. In MVP the
+destination is that account's **My Drive root** — there is no destination-folder
+picker yet (D-04 future enhancement; the data model keeps the column for it).
+Selection is by internal account **UUID**, never by email (B-FR8 sends IDs;
+emails are display/share strings only).
+
+## User scenarios
+
+- **Scenario 1 — Choose destination:** *Given* two destination-ready accounts,
+  *when* the user picks one in the wizard, *then* that account (and its root)
+  becomes the migration destination, with its free space (FR3) shown.
+- **Scenario 2 — Same account both sides:** *When* the account already chosen
+  as source is offered as destination, *then* it is not selectable — source and
+  destination must be different Google identities.
+- **Scenario 3 — Share guidance:** *After* choosing the destination, *then* the
+  wizard shows that account's email with the instruction to share the selected
+  source roots with it (D-01) before copying can succeed.
+
+## 2. Corrections / refinements to B-FR8 (decided)
+
+| B-FR8 says | We implement | Why |
+|---|---|---|
+| "User selects a drive mail from list of [2 or 3 destination drive mails]… from frontend we will send the source AccID… we send the destination AccID" | ✅ Kept, hardened: picker lists only the caller's accounts that are `ACTIVE` **and** pass the FR2 destination-capability check; IDs (UUIDs) travel in requests, emails never do. Backend re-validates ownership/status/capability/distinctness at creation (FR9) — the picker is a convenience, not the enforcement. | A tampered/stale client must not be able to aim a migration at another user's account or a read-only token (FR1/FR2). |
+| (destination = account only) | ✅ MVP keeps this (D-04): destination = account **root**, stored as the concrete destination root folder ID (not NULL). Clients still cannot *supply* a folder in MVP — any client-provided `destinationFolderId` is rejected; the server resolves and stores the root ID itself (§3.2). | Root-only is exactly what the FR2 spike gate (S1–S3) can validate under candidate `drive.file`; pre-existing-folder access (S4) needs its own scope decision later. |
+
+## 3. How it is implemented
+
+### 3.1 Picker UX (wizard step)
+
+- Lists the caller's **destination-ready** accounts as cards: email, display
+  name, status, granted destination capability (FR2), and free space from FR3
+  (`GET /api/v1/accounts/{id}/storage`, fetched for listed cards; a storage
+  failure on one card degrades to "capacity unknown" — FR3 E6/E9 — and never
+  blocks picking).
+- The currently chosen **source account is excluded/disabled** in this list
+  (Scenario 2). If no destination-ready account exists, the wizard routes to
+  FR2 connect (destination intent) instead of showing an empty dead end.
+- After a pick, the share-guidance panel (Scenario 3) shows the destination
+  email verbatim for the user's manual share step (D-01). Sharing is *not*
+  performed by DriveShift in MVP (auto-share via `permissions.create` is a
+  future enhancement, FR2 §6).
+
+### 3.2 Root semantics (concrete root IDs, never NULL)
+
+- **Resolved server-side:** at migration creation (FR9) the backend resolves
+  the destination account's root folder ID (`destination_root_id` value) via
+  `about.get` `rootFolderId` and stores it in `migrations.destination_folder_id`.
+  The client never supplies it (absent/`null` in the request means "use root" —
+  an instruction to the server, not a stored value). Symmetrically the scanner
+  resolves the **source root ID** into top-level rows' `source_parent_id` (FR6).
+- **Per-item:** expected destination parent for top-level PRESERVE folders/files
+  and for *every* FLATTEN file is that concrete destination root ID in
+  `destination_parent_id` (`expected_destination_parent_id`) — no NULL, no
+  sentinel value, no `"root"` string anywhere in stored data.
+- **Worker execution:** placement (FR8) just compares concrete IDs —
+  `expectedParent == destinationRootId` *is* the root test, so folder/file
+  processors need no NULL-root special cases.
+- **At the adapter (only place root is translated):** when the target parent
+  equals the destination root ID, `files.create`/`files.copy` **omit `parents`**
+  (Google/My Drive default root creation; the alias string `"root"` is never
+  sent as a parent ID). Verification (FR13) likewise normalises a Google
+  response with absent `parents` *or* `parents = [destinationRootId]` as
+  "at root".
+
+### 3.3 Validation rules (enforced at FR9 creation, defined here)
+
+1. Destination account exists, belongs to the caller, status `ACTIVE`.
+2. Passes `canDestination` over **granted** scopes (FR2 §3.2 — spike-decided
+   scope set in config). A source-only (read-only) token fails here with a
+   guided "reconnect this account with destination access" (scope upgrade).
+3. Provider subject ≠ source account's provider subject (different Google
+   identities, FR2 §3.8) — same-row or same-identity picks are rejected.
+4. Client-supplied `destinationFolderId` absent or `null` in MVP (meaning
+   "use root"); any client-supplied concrete folder ID → validation error
+   ("destination folder selection is not available yet"). The server then
+   resolves and stores the destination root ID (§3.2).
+5. Root resolution: `about.get` must yield `rootFolderId` for the destination
+   (and, at scan time, the source — FR6). If it cannot be resolved, creation/
+   scan fails as a retryable upstream error — there is **no NULL fallback**.
+6. Destination **access to source roots** (the D-01 shares) is *not* part of
+   account selection — it is verified per-root in FR9 preflight (destination
+   `files.get` on each selected root) and reported root-by-root. Selecting an
+   account is allowed before sharing; creating/copying is what needs the share.
+
+### 3.4 Future seam (deferred, D-04)
+
+When destination-folder selection lands: picker reuses FR4 browser endpoints
+against the destination account; the FR2 §3.2 gate (S4) decides whether that
+requires upgrading destination intent to full `drive` (pre-existing folders are
+outside candidate `drive.file`). The column already stores a concrete folder ID
+(the root ID in MVP); the future feature just stores the chosen folder's ID
+there instead — no schema or sentinel change needed.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Destination chosen, then disconnected/`REAUTH_REQUIRED` before creation | FR9 creation re-validates status (rule 1) and rejects with reconnect guidance; picker state is never trusted. |
+| E2 | Tampered request: another user's account UUID, source==destination, or any client-supplied folder ID | Rejected at creation (rules 1/3/4); another user's UUID → `404` first (FR1 anti-enumeration), then capability errors only for own accounts. Client-supplied root/folder IDs are never stored — root IDs are resolved server-side only. |
+| E3 | Destination account has full `drive` via upgrade (both capabilities true) | Selectable as destination; effective permission is the granted union (FR2 §3.2) — capability checks remain app-level policy. |
+| E4 | Same Google identity connected independently by two DriveShift users (FR2 §3.4) | Each user can only ever pick **their own** row; the other user's row/UUID is invisible (`404`). |
+| E5 | User shares source roots with the wrong email (typo, personal instead of destination) | Selection still succeeds; FR9 preflight destination-access check fails per root with the *expected* destination email shown — the fix is re-sharing, no migration is queued on a false premise. |
+| E6 | Destination storage full/unknown at pick time | Picker shows FR3 numbers/warning; selection is not blocked by FR7 — FR9 preflight gives the advisory fit verdict (FR3 §2). |
+| E7 | Only one connected account exists (the source) | Wizard offers FR2 destination-connect instead of a one-item picker (Scenario 2 makes the single account unpickable as destination). |
+| E8 | `about.get` returns no `rootFolderId` for source or destination | No NULL-root fallback: creation (destination) or scan initialisation (source) fails as a retryable upstream/`ACTION_REQUIRED` error naming root resolution — with concrete IDs everywhere, an unresolved root must be loud, never guessed. |
+
+## 5. Acceptance criteria
+
+- [ ] Picker lists only the caller's `ACTIVE`, destination-capable accounts
+      (with FR3 free space or an honest "unknown"), excluding the source identity.
+- [ ] Picking a destination and creating a migration stores the **concrete
+      destination root ID** (resolved server-side via `rootFolderId`) in
+      `destination_folder_id` and in top-level items' `destination_parent_id`
+      (source root ID likewise in top-level `source_parent_id`) — no NULL-root
+      storage anywhere; the adapter omits `parents` exactly when the expected
+      parent equals the destination root ID (FR11/FR12 tests).
+- [ ] Creation rejects (FR9): non-owned/`404` destination, non-ACTIVE,
+      lacking destination capability, source==destination identity, and any
+      client-supplied `destinationFolderId` in MVP.
+- [ ] After picking, the wizard displays the destination email + share
+      instruction; unshared roots are caught in FR9 preflight, not by FR7.
+
+## 6. Deferred to later documents
+
+- Creation payload fields/errors → `apiDesign.md` via FR9.
+- Placement resolution against root/structural folders → FR8.
+- Destination-folder picker + scope re-decision (S4) → future (D-04).
+
+---
+
+*FR7 finalized.*
