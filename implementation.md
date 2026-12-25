@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4/F5/FR6/FR7 — FINALIZED** (incl. review corrections). FR8 written — in review. FR9 onward not yet written. |
+| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4/F5/FR6/FR7/FR8 — FINALIZED** (incl. review corrections). **FR9 — FINALIZED** (incl. review). FR10 onward pending. |
 
 ---
 
@@ -43,8 +43,8 @@
 | FR5 | Selection semantics | B-FR6 cases | A FR-07 | ✅ **Finalized** |
 | FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ✅ **Finalized** |
 | FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ✅ **Finalized** |
-| FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ✅ Written — in review |
-| FR9 | Migration creation + preflight | — | A FR-10 | ⏳ Pending |
+| FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ✅ **Finalized** |
+| FR9 | Migration creation + preflight | — | A FR-10 | ✅ Written — in review |
 | FR10 | Background processing (outbox, RabbitMQ, worker) | B-FR10 | A FR-18, FR-19 | ⏳ Pending |
 | FR11 | Folder creation phase + barrier (PRESERVE) | B-FR11 (1) | A FR-12, FR-13 | ⏳ Pending |
 | FR12 | File copy phase (destination-authenticated) | B-FR11 (2) | A FR-14 | ⏳ Pending |
@@ -1559,3 +1559,151 @@ there instead — no schema or sentinel change needed.
 ---
 
 *FR7 finalized.*
+
+---
+---
+
+# FR8 — Automatic placement (PRESERVE / FLATTEN resolution)
+
+**Traces to:** B-FR9 (automatic placement once source/destination/files/mode are
+chosen), B Option (a) PRESERVE cases 1–3, B Option (b) FLATTEN cases 1–3,
+A FR-09.
+**Depends on:** FR6 (manifest incl. structural rows + concrete source root ID),
+FR7 (concrete destination root ID).
+**Needed by:** FR11 (folder creation order/mappings), FR12 (copy parents),
+FR13 (verification expectations).
+
+## 1. Requirement
+
+Given the frozen manifest and the chosen mode, **automatically compute where
+every item belongs at the destination** — before any Google write call:
+`PRESERVE` recreates the source hierarchy under the destination root;
+`FLATTEN` puts every file directly under the destination root and creates no
+folders. Placement is a pure function of manifest + root IDs (no Google
+calls); FR11/FR12 then execute exactly this plan.
+
+## User scenarios
+
+- **Scenario 1 — PRESERVE folder:** *Given* selected folder `College` containing
+  `Projects/Project1.pdf` and `resume.pdf`, *when* placement runs, *then*
+  `College` maps under the destination root, `Projects` under mapped `College`,
+  and both PDFs under mapped parents — B Option (a) Case 2/3.
+- **Scenario 2 — PRESERVE loose nested file:** *Given* only `A/B/file.pdf`
+  selected (`A`,`B` structural, FR6), *when* placement runs, *then* `A` maps
+  under the destination root, `B` under mapped `A`, and the file under mapped
+  `B` — reconstructing the full path (D-02).
+- **Scenario 3 — FLATTEN:** *Given* the same selections, *when* mode is
+  FLATTEN, *then* no folder mappings exist and every file's expected parent is
+  the destination root ID (B Option (b)).
+
+## 2. Corrections / refinements to B Option (a)/(b) (decided)
+
+| B says | We implement | Why |
+|---|---|---|
+| PRESERVE Case 1 (files): root files have `parent_id as NULL`; folder files need "parent folders discovered" | Root is a **concrete ID, never NULL**: root-level items' `source_parent_id`/`destination_parent_id` hold the source/destination root IDs (FR6/FR7). Folder files resolve through the structural-folder mapping. | Worker placement/comparison logic stays uniform (single ID-equality test for root); NULL-root branches are the bug farm the root-ID decision removed. |
+| FLATTEN: "No folder in Manifest… parent_id as NULL… we don't even need to create the Migration Table" | Manifest still records folders + true source parents (FR6); FLATTEN simply creates **no destination folders/mappings** and overrides every *file's* expected parent to the destination root ID. Folder rows are placement-`SKIP`. | Source lineage stays auditable/reportable (FR16) and cleanup scope (FR15) stays computable; skipping the manifest would blind reporting. |
+| (implied) selected folder's ancestors matter in PRESERVE | **Only individual files** get structural ancestors (D-02). A *selected folder* is itself a placement root: it maps directly under the destination root, its unselected ancestors are **not** recreated. | The user selected that folder as the unit to migrate; recreating its whole ancestry would surprise (and differs from file-only semantics, which need the path to exist). |
+
+## 3. How it is implemented
+
+### 3.1 Placement resolution (pure function over the manifest)
+
+Inputs per item: `source_parent_id` (concrete; source root ID at top level),
+`parent_item_id`, `selection_type`, entry type, mode; plus the two root IDs.
+Resolution of any item's expected destination parent:
+
+```
+resolve(item):
+  if item is SKIPPED shortcut:            → NONE (never placed)
+  if mode == FLATTEN:
+      file  → destinationRootId
+      folder→ NONE (not created; summary only)
+  else PRESERVE:
+      if item.source_parent_id == sourceRootId:
+          → destinationRootId                       # top-level anything
+      else:
+          → folderMapping[item.source_parent_id].destination_folder_id
+            (must exist and be VERIFIED before use — FR11 barrier)
+```
+
+One rule covers every B case: subsumed/overlapping selections (FR5) need no
+special-casing because resolution keys off the **recorded source parent**, not
+off how the item was selected. A selected file inside a selected folder thus
+resolves via its parent folder's mapping, exactly like a discovered file.
+
+### 3.2 What gets a folder mapping (PRESERVE only)
+
+One mapping per manifest **FOLDER** row — `SELECTED`, `DISCOVERED`, and
+`STRUCTURAL` alike (columns in `databaseDesign.md`; creation execution is
+FR11): `source_folder_id`, `source_parent_folder_id`, `expected_destination_parent_id`
+(resolved per §3.1 once the parent mapping is verified; root-level folders get
+the destination root ID immediately), `destination_folder_id` (filled by FR11).
+FLATTEN creates zero mappings. Empty folders are mappings like any other
+(that is their deliverable in PRESERVE).
+
+### 3.3 When expected parents are materialised
+
+Two moments, keeping "pending" distinct from "root" (pending = parent mapping
+not yet created, a transient folder-phase state — never stored at file phase):
+
+1. **Post-scan planning (both modes):** root-level items and all FLATTEN files
+   get `expected_destination_parent_id` = destination root ID / per-mode value
+   immediately; non-root PRESERVE items referencing a not-yet-created parent
+   folder stay *pending resolution*.
+2. **Folder phase (FR11) / file-phase gate:** each folder's expected parent is
+   set when its parent mapping verifies; after the FR11 barrier, a single
+   bulk resolution stamps every remaining item's concrete expected parent from
+   the verified mappings. From the file phase onward, **every** placed item's
+   expected parent is a concrete ID (root or mapped folder) — the FR13
+   verification target.
+
+### 3.4 Worked examples (destination root = `DROOT`, source root = `SROOT`)
+
+| Manifest item | PRESERVE expected parent | FLATTEN expected parent |
+|---|---|---|
+| Folder `College` (`SELECTED`, parent `SROOT`) | `DROOT` (mapping created) | — not created |
+| Folder `College/Projects` (`DISCOVERED`) | mapping(`College`).destination | — not created |
+| File `Projects/Project1.pdf` | mapping(`Projects`).destination | `DROOT` |
+| File `College/resume.pdf` | mapping(`College`).destination | `DROOT` |
+| Loose file `A/B/file.pdf` (`SELECTED`) | mapping(`B`).destination | `DROOT` |
+| Structural `A` / `B` | `DROOT` / mapping(`A`).destination | — (row only exists in PRESERVE) |
+| Nested selected folder `X/B` (parent `X` unselected) | `DROOT` (placement root — §2) | — not created |
+| File at source root | `DROOT` | `DROOT` |
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Item's `source_parent_id` is neither the source root ID nor a manifest folder (shouldn't happen — FR6 invariants) | Placement unresolvable → item `BLOCKED` with a scan-integrity error (FR13/FR14 reporting); never guessed to root. |
+| E2 | Parent folder mapping failed/blocked (FR11) | Descendants stay pending→`BLOCKED_BY_PARENT_FAILURE` (FR14); independent branches unaffected; file phase per FR11 barrier rules. |
+| E3 | Multi-parent source file | Placement follows the single recorded `source_parent_id` (FR6 §3.5) — other locations ignored, by design. |
+| E4 | Duplicate names under one destination parent | Allowed — placement keys on IDs, Google permits same-name siblings; no renaming/deduping by name anywhere. |
+| E5 | Selected folder nested under unselected ancestors vs loose file inside it | Folder maps to `DROOT` (§2); the loose file *inside that same folder*, if also individually selected, resolves via the folder's mapping (overlap rule §3.1) — no double path. Quartet covered in §3.4. |
+| E6 | FLATTEN with name collisions (same filename from different source folders) | All land in `DROOT` possibly with identical names — Google allows it; FR13 verifies by **destination ID + parent**, not name uniqueness. (Renaming is out of scope.) |
+| E7 | Empty selected folder | PRESERVE: mapping created, zero file placements. FLATTEN: `SKIP`, reported in summary (FR16). |
+| E8 | Shortcuts (`SKIPPED` rows) | Placement `NONE` in both modes; processors ignore them (FR6). |
+
+## 5. Acceptance criteria
+
+- [ ] For every B Option (a)/(b) case (files-only root/nested, folders-only,
+      combined; PRESERVE vs FLATTEN), resolved expected parents match §3.4 —
+      asserted by unit tests over fixture manifests with concrete root IDs.
+- [ ] No placed item ever stores a NULL/`"root"`/sentinel parent at or after
+      the file phase; pending resolution exists only transiently in the folder
+      phase and is never mistaken for root.
+- [ ] FLATTEN produces zero folder mappings and every file's expected parent ==
+      destination root ID; PRESERVE produces exactly one mapping per
+      non-skipped folder row (incl. structural and empty).
+- [ ] Unresolvable-parent items (E1) and blocked subtrees (E2) surface as
+      blocked with reasons — placement never falls back to root silently.
+
+## 6. Deferred to later documents
+
+- Mapping-table write mechanics, post-barrier bulk stamp → FR11/FR12 + `databaseDesign.md`.
+- FR13 verification comparisons against these expectations.
+- Destination-folder placement (non-root) → future (D-04); §3.1's root legs
+  are the only place it would change.
+
+---
+
+*FR8 finalized.*
