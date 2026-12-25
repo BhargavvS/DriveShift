@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4/F5/FR6/FR7/FR8 — FINALIZED** (incl. review corrections). **FR9 — FINALIZED** (incl. review). FR10 onward pending. |
+| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4/F5/FR6/FR7/FR8/FR9 — FINALIZED** (incl. review corrections). FR10 written — in review. FR11 onward not yet written. |
 
 ---
 
@@ -44,8 +44,8 @@
 | FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ✅ **Finalized** |
 | FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ✅ **Finalized** |
 | FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ✅ **Finalized** |
-| FR9 | Migration creation + preflight | — | A FR-10 | ✅ Written — in review |
-| FR10 | Background processing (outbox, RabbitMQ, worker) | B-FR10 | A FR-18, FR-19 | ⏳ Pending |
+| FR9 | Migration creation + preflight | — | A FR-10 | ✅ **Finalized** |
+| FR10 | Background processing (outbox, RabbitMQ, worker) | B-FR10 | A FR-18, FR-19 | ✅ Written — in review |
 | FR11 | Folder creation phase + barrier (PRESERVE) | B-FR11 (1) | A FR-12, FR-13 | ⏳ Pending |
 | FR12 | File copy phase (destination-authenticated) | B-FR11 (2) | A FR-14 | ⏳ Pending |
 | FR13 | Verification | B-FR11 | A FR-15 | ⏳ Pending |
@@ -1707,3 +1707,173 @@ not yet created, a transient folder-phase state — never stored at file phase):
 ---
 
 *FR8 finalized.*
+
+---
+---
+
+# FR9 — Migration creation & preflight
+
+**Traces to:** A FR-10 (create = durable record + outbox in one transaction,
+`202 Accepted`, no scanning/copying in the request), A FR-07 (backend never
+trusts client item metadata), FR3/FR5/FR7 seams defined earlier.
+**Depends on:** FR2 (accounts/capabilities), FR3 (storage), FR5 (selection
+payload), FR7 (destination root resolution).
+**Needed by:** FR10 (outbox/worker handoff), FR6 (scanner consumes the root
+rows created here).
+
+## 1. Requirement
+
+`POST /api/v1/migrations` accepts the user's *intent* — source account,
+destination account (root), mode, selected root IDs — validates it thoroughly
+(including live Drive checks on the selected roots), and **atomically** creates
+a durable `QUEUED` migration plus its first outbox event, returning `202`.
+After commit, the job belongs to the worker (FR10); the browser may close.
+
+## User scenarios
+
+- **Scenario 1 — Happy path:** *Given* a valid selection and both accounts
+  ready, *when* the user confirms, *then* the API returns `202` with the
+  migration ID within ~a second for typical root counts, and the job appears
+  in migration history as `QUEUED / SCAN`.
+- **Scenario 2 — Unshared source:** *Given* the destination cannot yet access a
+  selected root (D-01 share missing), *when* the user confirms, *then* creation
+  is rejected naming that root and the destination email to share with — no
+  migration row is created.
+- **Scenario 3 — Double-click / retry:** *Given* the same create request is
+  submitted twice with the same idempotency key (double-click, network retry
+  after a lost response), *then* exactly one migration exists and both calls
+  return it.
+
+## 2. How it is implemented
+
+### 3.1 Request & validation (synchronous, before any write)
+
+Headers: session auth (FR1), `Content-Type: application/json`,
+**`Idempotency-Key: <client-generated UUID>` (required)**. Body (wire contract
+in `apiDesign.md`):
+
+```json
+{ "sourceAccountId": "…uuid…", "destinationAccountId": "…uuid…",
+  "destinationFolderId": null, "folderStructure": "PRESERVE",
+  "selectedItems": [ {"id": "drive-file-id", "type": "FILE"} ],
+  "options": { "verifyChecksumsWhenAvailable": true,
+               "includeShortcuts": false, "sourceCleanup": "KEEP_SOURCE" } }
+```
+
+Checks, in order — all failures create **nothing** (no migration, no
+idempotency record, so a fixed retry with the same key can succeed):
+
+1. **Shape:** mode ∈ {PRESERVE, FLATTEN}; 1..1,000 selected items
+   (configurable cap, FR5); each `id` non-empty, each declared `type` ∈
+   {FILE, FOLDER}; `destinationFolderId` absent/null only (FR7 rule 4);
+   `includeShortcuts`, if sent, must be `false` in MVP (D-08);
+   `sourceCleanup` ∈ {KEEP_SOURCE (default), TRASH_SOURCE} recorded as
+   *intent only* — execution still requires the separate FR15 approval.
+2. **Accounts:** source & destination exist for this user (`404` otherwise),
+   `ACTIVE`, source passes `canSource`, destination passes `canDestination`,
+   provider subjects differ (FR7 §3.3 rules 1–3).
+3. **Root re-validation (live, bounded):** de-duplicate IDs, then fetch each
+   root's metadata **as the source account** with bounded concurrency (5) and
+   an overall deadline (~15 s): must exist, `trashed=false` (FR4), accessible.
+   Server-derived type must match declared (`FILE`/`FOLDER`); a shortcut root
+   is the one exception — accepted as a future `SKIPPED` row (FR6), not a
+   rejection, unless *all* roots are shortcuts (then: no eligible roots →
+   reject). All invalid roots are collected and reported together (not
+   fail-on-first). Google `429/5xx/timeout` during validation → **retryable
+   error, nothing created** (safe to retry with the same idempotency key).
+4. **Destination access (D-01):** fetch each root **as the destination
+   account** (`files.get`): every root must be readable by the destination
+   (selected folder shares cover their subtree; loose files need their own
+   access). Any inaccessible root → reject the whole request, naming each
+   failing root and the destination email to share with (Scenario 2).
+5. **Root resolution:** resolve the destination root ID via `about.get`
+   `rootFolderId` as destination (FR7 §3.3 rule 5; failure → retryable error,
+   nothing created).
+
+### 3.2 Atomic creation transaction
+
+One PostgreSQL transaction — either everything lands or nothing does:
+
+1. Lock/insert the **idempotency record** scoped `(user_id, key)` with a
+   SHA-256 fingerprint of the canonicalised request (normalised: sorted unique
+   selected IDs, applied option defaults). Same key + same fingerprint → return
+   the existing migration (idempotent replay, Scenario 3, incl. two truly
+   concurrent duplicates — the unique key serialises them). Same key +
+   different fingerprint → `409` (contract in `apiDesign.md`).
+2. Insert the **migration row**: `QUEUED`, phase `SCAN`, `scan_status=PENDING`,
+   mode, source/destination account IDs, `destination_folder_id` = resolved
+   destination root ID (concrete, FR7), counters zero.
+3. Insert **root manifest rows** from the step-3 validation fetches (no extra
+   Google calls): `SELECTED` files/folders with name/mime/size/md5/modified/
+   parents/webViewLink (depth provisional 0; FR6 refines depths/chains), and
+   `SKIPPED` rows for shortcut roots. Client-supplied metadata is never stored
+   as truth — only the re-fetched values.
+4. Insert the **outbox event** (`migration.created`, payload = IDs only, D-10).
+
+Commit → respond `202 {migrationId, status: QUEUED, currentPhase: SCAN, createdAt}`.
+The FR10 outbox publisher then delivers to RabbitMQ; the worker (FR6) creates
+scan tasks from the `SELECTED` folder rows and structural chains for files.
+No scanning, folder creation, or copying ever happens inside this request.
+
+### 3.3 Post-scan preflight (advisory, worker-side)
+
+After FR6 completes the manifest, the worker computes and stores migration
+**warnings** (surfaced by FR16; never silently dropped, never hard-blocking
+except where FR6 already blocked the phase):
+
+- **Capacity estimate:** `Σ source_size_bytes` (lower bound — native files
+  report 0/absent, FR6 §3.5) vs destination free space from a *fresh* FR3
+  snapshot: fits → no warning; exceeds → `CAPACITY_MAY_BE_INSUFFICIENT`
+  warning quoting both numbers; limit unknown → `CAPACITY_UNKNOWN` warning.
+  Advisory only (FR3 §2): the job still proceeds; quota failures during copy
+  are classified per item in FR12/FR14.
+- **Skipped inventory:** shortcut count (whole job, incl. discovered) summarised
+  for the final report (FR16).
+
+Writable-state note: creation-time checks (3.1) are the *gate*; post-scan
+preflight (3.3) is *information*. Permission revocations between them surface
+again as FR12 copy errors — preflight is never treated as a guarantee (A FR-10).
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Double-submit / lost response / concurrent duplicate creates | Idempotency record (§3.2 rule 1): one migration, identical `202` for replays; different body under same key → `409`. |
+| E2 | Validation passes, DB transaction fails | Full rollback — no migration, no root rows, no outbox; Google was only read, so retry is clean. |
+| E3 | Google 429/5xx/timeout during root validation or root resolution | Retryable error, nothing created (checks happen pre-transaction). Client retries with same key. |
+| E4 | One root deleted/trashed/type-changed since browsing | Collected with all other invalid roots in one `422`-style validation response (§3.1 rule 3) — user fixes selection and resubmits; no partial migration. |
+| E5 | Destination access missing for *some* roots | Whole request rejected, every unshared root named with the destination email (Scenario 2). Partial-scope migrations are never silently created. |
+| E6 | All selected roots are shortcuts | Rejected ("no eligible items") — a migration consisting only of `SKIPPED` rows is not queued. |
+| E7 | Account disconnected/`REAUTH_REQUIRED` between picker and POST | §3.1 rule 2 re-checks live status from DB (and token usability surfaces at first Google call) → rejected with reconnect guidance. |
+| E8 | 1,000-root selection (at cap) | Validation fan-out is bounded-concurrency with a deadline; exceeding the deadline → retryable error rather than a half-validated queue (E3). Typical selections are single-digit roots. |
+| E9 | `Idempotency-Key` missing/malformed | Rejected (`400`-class, `apiDesign.md`) — creates are never accepted unkeyed, because a lost-response retry could double-queue a migration. |
+| E10 | Client sends `destinationFolderId` of a real folder (future-feature anticipation) | Rejected per FR7 rule 4 — root ID is server-resolved (§3.1 rule 5), never client-supplied. |
+
+## 5. Acceptance criteria
+
+- [ ] Valid request → `202` + `QUEUED/SCAN` migration; root rows + outbox event
+      exist in the same commit or not at all (kill-DB-mid-transaction test).
+- [ ] Replay with same key+body returns the same migration and creates no
+      duplicate; same key+different body → `409`; missing key → rejected.
+- [ ] Unshared/inaccessible/deleted/type-mismatched roots → nothing created,
+      all offending roots named in one response, destination email shown for
+      share failures.
+- [ ] Shortcut roots become `SKIPPED` rows and don't block other roots; an
+      all-shortcut selection is rejected with no migration.
+- [ ] Stored metadata on root rows equals re-fetched Drive values (tampered
+      client name/size/type has no effect); `destination_folder_id` equals the
+      server-resolved root ID.
+- [ ] Post-scan capacity warning appears when the size estimate exceeds known
+      free space, and the job still proceeds (advisory), with quota failures
+      surfacing per-item later (FR12/FR14).
+
+## 6. Deferred to later documents
+
+- Exact payloads, error envelope/codes, deadline/concurrency config values →
+  `apiDesign.md`; idempotency/migration/outbox columns → `databaseDesign.md`.
+- Outbox publishing, worker claiming, phase transitions → FR10.
+- Migration list/detail/items/audit read endpoints → FR16.
+
+---
+
+*FR9 finalized.*
