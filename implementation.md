@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4/F5/FR6/FR7/FR8/FR9 — FINALIZED** (incl. review corrections). FR10 written — in review. FR11 onward not yet written. |
+| Status | **FR1–FR10 — FINALIZED** (incl. review corrections). FR11–FR17 written — awaiting bulk review. |
 
 ---
 
@@ -45,14 +45,14 @@
 | FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ✅ **Finalized** |
 | FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ✅ **Finalized** |
 | FR9 | Migration creation + preflight | — | A FR-10 | ✅ **Finalized** |
-| FR10 | Background processing (outbox, RabbitMQ, worker) | B-FR10 | A FR-18, FR-19 | ✅ Written — in review |
-| FR11 | Folder creation phase + barrier (PRESERVE) | B-FR11 (1) | A FR-12, FR-13 | ⏳ Pending |
-| FR12 | File copy phase (destination-authenticated) | B-FR11 (2) | A FR-14 | ⏳ Pending |
-| FR13 | Verification | B-FR11 | A FR-15 | ⏳ Pending |
-| FR14 | Retry, recovery, resumability | B Retry cases 1–3, max-retry cases | A FR-16, FR-17, FR-20 | ⏳ Pending |
-| FR15 | Source cleanup (approval-gated) | B-FR12 | A FR-23 | ⏳ Pending |
-| FR16 | Progress, history, pause/resume/cancel | B-FR14, B-FR15, feature 4–5 | A FR-21, FR-22 | ⏳ Pending |
-| FR17 | Audit, observability, security | — | A FR-24, §9 | ⏳ Pending |
+| FR10 | Background processing (outbox, RabbitMQ, worker) | B-FR10 | A FR-18, FR-19 | ✅ **Finalized** |
+| FR11 | Folder creation phase + barrier (PRESERVE) | B-FR11 (1) | A FR-12, FR-13 | ✅ Written — awaiting review |
+| FR12 | File copy phase (destination-authenticated) | B-FR11 (2) | A FR-14 | ✅ Written — awaiting review |
+| FR13 | Verification | B-FR11 | A FR-15 | ✅ Written — awaiting review |
+| FR14 | Retry, recovery, resumability | B Retry cases 1–3, max-retry cases | A FR-16, FR-17, FR-20 | ✅ Written — awaiting review |
+| FR15 | Source cleanup (approval-gated) | B-FR12 | A FR-23 | ✅ Written — awaiting review |
+| FR16 | Progress, history, pause/resume/cancel | B-FR14, B-FR15, feature 4–5 | A FR-21, FR-22 | ✅ Written — awaiting review |
+| FR17 | Audit, observability, security | — | A FR-24, §9 | ✅ Written — awaiting review |
 
 Complete end-to-end flow, database design, and API documentation are written after
 all FRs above are reviewed (`databaseDesign.md`, `apiDesign.md`).
@@ -1877,3 +1877,1111 @@ again as FR12 copy errors — preflight is never treated as a guarantee (A FR-10
 ---
 
 *FR9 finalized.*
+
+---
+---
+
+# FR10 — Background processing (outbox, RabbitMQ, worker)
+
+**Traces to:** B-FR10 (background processing: folders first, then files from the
+manifest), A FR-18 (transactional outbox + RabbitMQ), A FR-19 (phases/
+concurrency), A FR-17 (leases/recovery — mechanics here, policy in FR14).
+**Depends on:** FR9 (migration + outbox event in one transaction).
+**Needed by:** FR6/FR11/FR12 (all execution), FR14 (retries/recovery loops),
+FR16 (progress derives from the state this FR maintains).
+
+## 1. Requirement
+
+All long-running work (scan, folder creation, file copy, verification) executes
+in a **separate worker process**, triggered reliably from the database —
+never inside HTTP requests, never dependent on browser/laptop lifetime.
+PostgreSQL is the sole authority on job state; RabbitMQ only *wakes* workers.
+Losing a message, duplicating a message, or crashing any process must never
+lose or double-execute work (at-least-once delivery + idempotent claiming).
+
+## User scenarios
+
+- **Scenario 1 — Browser closes:** *Given* a `202` from FR9, *when* the user
+  closes the browser, *then* the worker still scans/copies/verifies to
+  completion server-side.
+- **Scenario 2 — Worker crash/restart:** *Given* the worker dies mid-job,
+  *when* any worker (re)starts, *then* it resumes from PostgreSQL state —
+  verified items are skipped, in-flight items are reconciled per FR14.
+- **Scenario 3 — RabbitMQ outage:** *Given* the broker is briefly unavailable,
+  *when* it returns, *then* queued wakeups deliver and no migration is lost
+  (outbox rows + DB recovery scan, §3.4).
+
+## 2. How it is implemented
+
+### 3.1 Topology & components
+
+```mermaid
+flowchart LR
+    API[Go API process<br/>+ outbox publisher loop] -->|commit migration+outbox| PG[(PostgreSQL<br/>source of truth)]
+    API -->|durable msg, publisher confirms| MQ[(RabbitMQ<br/>migration.jobs + DLQ)]
+    MQ --> W[Go worker process<br/>consume → claim from PG → Drive calls]
+    W -->|state updates| PG
+    W -->|files.list/create/copy/get| G[Google Drive API]
+    W -.->|recovery scan: due retries, expired leases, orphans| PG
+```
+
+- **Outbox publisher** runs as a loop inside the API process (no extra binary
+  in MVP; separable later). Poll `OUTBOX_POLL_INTERVAL` (default 1 s): claim a
+  batch of due `PENDING` outbox rows (`FOR UPDATE SKIP LOCKED`, mark
+  `PUBLISHING` with a short lease owner), publish each with **publisher
+  confirms** as a **persistent** message (delivery mode 2) to the durable queue
+  `migration.jobs`, then mark `PUBLISHED` (+`published_at`). Publish failure →
+  back to `PENDING` with `attempt_count++`, exponential `next_attempt_at`
+  (FR14 helper; after a large cap, `FAILED` + alert — the DB recovery scan in
+  §3.4 still finds the migration, so `FAILED` here can never lose the job).
+- **Message format (IDs only, D-10):**
+  `{eventId, eventType: "migration.work_requested", migrationId}` — no file
+  data, no tokens, no item payloads. Event ID = outbox row ID, carried so
+  duplicate deliveries are recognisable in logs (dedupe itself is by DB state).
+- **Queue:** durable `migration.jobs` with dead-letter exchange to durable
+  `migration.jobs.dlq`. Prefetch bounded by worker concurrency (below).
+
+### 3.2 Worker consumption & acknowledgement
+
+1. Consume manually-acked messages. Malformed payload (bad JSON/missing IDs)
+   → **reject to DLQ immediately** (poison; nothing in DB can fix it).
+2. Valid wakeup → load the migration from PostgreSQL:
+   - Terminal (`COMPLETED/PARTIALLY_COMPLETED/FAILED/CANCELLED`) → **ack & discard** (duplicate/no-op wakeups are expected, D-10 duplicate-delivery safety).
+   - `PAUSED`/`ACTION_REQUIRED` → ack & discard (resume/retry publishes a fresh wakeup, FR14/FR16).
+   - Otherwise enter the **drain loop** (§3.3) for this migration until no work
+     is currently claimable (phase done, waiting on retries, or blocked).
+3. **Ack only after** every state change this wakeup caused is committed to
+   PostgreSQL. Crash before ack → redelivery → drain loop re-enters from DB
+   state (idempotent by construction). Retryable per-item failures are
+   persisted as `RETRY_WAIT` + `next_retry_at` (FR14) and then acked — the
+   message is *not* nack-looped; the recovery scheduler (§3.4) re-wakes the
+   migration when retries come due.
+4. Graceful shutdown (`SIGTERM`): stop consuming and stop claiming; let
+   in-flight Google calls finish within a bounded grace window and persist
+   their outcomes; anything not yet remotely started loses its lease and
+   returns to claimable (FR14 uncertain-outcome rules cover calls that *were*
+   started).
+
+### 3.3 Claim protocol & phase dispatch (the drain loop)
+
+All work units — scan tasks (FR6), folder mappings (FR11), manifest items
+(FR12) — use one claiming discipline:
+
+```
+BEGIN;
+SELECT … WHERE migration_id=$1 AND status IN (claimable)
+  AND (next_retry_at IS NULL OR next_retry_at<=now())
+  AND (locked_until IS NULL OR locked_until<now())
+ORDER BY depth, created_at LIMIT $batch
+FOR UPDATE SKIP LOCKED;
+UPDATE … SET status=IN_PROGRESS, locked_by=$workerId,
+             locked_until=now()+30s, lease_version=lease_version+1;
+COMMIT;   -- never hold a transaction across a Google call
+… call Google outside any DB transaction …
+BEGIN; UPDATE … SET <outcome> WHERE id=$id AND lease_version=$v
+  AND locked_by=$workerId; COMMIT;   -- stale owners cannot overwrite (CAS)
+```
+
+- **Lease heartbeat:** while a claimed unit's Google call runs longer than the
+  lease (30 s, configurable), the worker extends `locked_until` (10 s interval,
+  conditional on `lease_version`+owner). Lease expiry does not prove the call
+  failed — FR14 treats expired-lease `IN_PROGRESS` units as *uncertain* and
+  reconciles before re-calling Google.
+- **Dispatch by migration `current_phase`:** `SCAN` → claim scan tasks (FR6);
+  `FOLDER_CREATE`/`FOLDER_VERIFY` → folder processor (FR11);
+  `FILE_COPY`/`FILE_VERIFY` → file processor (FR12/FR13);
+  `FINALIZE`/`SOURCE_CLEANUP` → FR15/FR16 finalisers.
+- **Phase coordinator (only transition owner):** after a drain pass, a single
+  transaction locks the migration row and checks the FR6/FR11/FR12 transition
+  conditions (scan complete; all required folders verified; files terminal).
+  Individual item workers never transition phases. FLATTEN never enters folder
+  phases (FR6 §3.4).
+- **Concurrency:** bounded by config — global in-flight items per worker
+  (`WORKER_CONCURRENCY`, default 10) **and** a per-Google-account limiter
+  (default 4, FR14) shared across that worker's goroutines; pause/cancel flags
+  are checked before every claim (FR16). Multi-worker deployments divide work
+  naturally via `SKIP LOCKED` (a lease is per-unit, not per-migration).
+
+### 3.4 Recovery scheduler (PostgreSQL is the authority)
+
+A loop in every worker (default every 5 s, configurable) finds migrations whose
+`updated_at`/work is stalled and ensures a wakeup exists, covering every loss
+mode: unpublished/failed outbox rows, lost RabbitMQ messages, workers that
+crashed mid-drain, and retries that became due with no message:
+
+- Migrations in non-terminal, non-paused phases with (a) claimable work,
+  (b) a `RETRY_WAIT` unit whose `next_retry_at` passed, or (c) an
+  `IN_PROGRESS` unit whose lease expired (→ FR14 uncertain handling on claim).
+- For each, publish a fresh `migration.work_requested` (new event ID is fine —
+  delivery is a hint; DB state decides). Stalled-detection uses a threshold
+  (e.g. no progress for >30 s while work is claimable) to avoid wakeup spam
+  during healthy long Google calls.
+- This scheduler is also what makes §3.2's ack semantics safe: acking early
+  can never strand work, because due work in PostgreSQL always gets re-woken.
+
+### 3.5 Health & observability hooks
+
+Worker exposes its own tiny HTTP listener (`WORKER_HTTP_ADDR`): `/health/live`
+(process up) and `/health/ready` (PostgreSQL + RabbitMQ reachable), plus the
+FR17 metrics surface (queue depth consumed here; item/lease metrics in FR14/17).
+Worker identity = `hostname + boot UUID`, stamped on leases/audit.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Publisher crashes after RabbitMQ confirms but before marking `PUBLISHED` | Duplicate wakeup on next publish — worker dedupes by DB state (§3.2 rule 2). Expected, safe. |
+| E2 | RabbitMQ down at creation/publish time | Outbox rows stay `PENDING` (bounded backoff); API creation still succeeded (DB-first). Recovery follows §3.4 once broker returns. |
+| E3 | Two workers claim the same migration concurrently | `SKIP LOCKED` gives each unit to exactly one owner; phase transitions serialise on the migration row lock. |
+| E4 | Worker killed mid-Google-call (lease expires while call may have landed) | Unit returns claimable after expiry as FR14 *uncertain* → reconcile via `appProperties`/destination-ID before any repeat create/copy. Never blind-retry. |
+| E5 | Slow/stalled worker holds lease past expiry, then writes late | CAS on `(lease_version, locked_by)` rejects the stale write; the newer owner's state stands. Heartbeat (30 s lease/10 s beat) makes this rare, not impossible — hence CAS. |
+| E6 | Poison message (malformed JSON, unknown fields, nonexistent migration ID) | Malformed → DLQ. Nonexistent/terminal migration → ack & discard (log at warn). Processing errors never DLQ the wakeup — item state in DB drives FR14 retries. |
+| E7 | Message arrives for a phase whose prerequisites aren't met (e.g. FILE_COPY wakeup during scan) | Drain loop dispatches by *current* DB phase only; out-of-phase wakeups degenerate to a no-op pass + coordinator re-check. DB order, not message order, governs. |
+| E8 | Clock skew across processes affecting leases/`next_retry_at` | All timestamps are DB-server `now()`-based (`timestamptz`); app clocks only stamp audit/display times. |
+| E9 | API scaled to multiple replicas (future) | Publishers race safely via `SKIP LOCKED` outbox claiming; duplicate publishes remain possible-but-harmless (E1). No sticky routing assumed. |
+| E10 | Graceful shutdown during a big copy call that exceeds grace window | Process exits after grace; lease expires; FR14 reconciliation adopts or retries the remote result — shutdown never marks it failed blindly. |
+
+## 5. Acceptance criteria
+
+- [ ] Migration created via FR9 is picked up with no client connection held;
+      killing the browser/client mid-job has zero effect on completion.
+- [ ] Killing the worker at arbitrary points (between claim, mid-Google-call,
+      post-commit pre-ack) resumes correctly: no lost units, no double execution
+      beyond FR14-reconciled uncertain ops, stale writes CAS-rejected.
+- [ ] Stopping RabbitMQ stalls wakeups but loses nothing: on recovery, jobs
+      complete via outbox/DB state (E2/E1 tested).
+- [ ] Duplicate and out-of-phase wakeups are no-ops; malformed messages land in
+      the DLQ and nothing else is affected.
+- [ ] Phase transitions occur only via the coordinator transaction (concurrent
+      workers cannot skip the FR11 folder barrier or finalize early).
+- [ ] `SIGTERM` drains gracefully: no new claims, in-flight outcomes persisted
+      or left for FR14 reconciliation, process exits within the grace window.
+
+## 6. Deferred to later documents
+
+- Outbox/lease columns, indexes (due-retry/expired-lease partial indexes) →
+  `databaseDesign.md`; queue/exchange names + env config → `apiDesign.md`/FR17-ops.
+- Uncertain-outcome reconciliation details, backoff/classification → FR14.
+- Pause/cancel flag semantics → FR16 (checked here at claim time).
+- Publisher-as-separate-binary, quorum queues, multi-region workers → future scale-out.
+
+---
+
+*FR10 finalized.*
+
+---
+---
+
+# FR11 — Folder creation phase & barrier (PRESERVE only)
+
+**Traces to:** B-FR11 (folder creation via `file.create()`, response fields,
+verify returned parent vs destination parent from mapping table),
+B complete-process Phase 1 (create all → verify all → retry failures),
+A FR-12/FR-13.
+**Depends on:** FR6 (manifest folders), FR8 (placement/mappings), FR10 (claim/lease).
+**Needed by:** FR12 (file phase cannot start until the barrier passes).
+
+## 1. Requirement
+
+In PRESERVE mode, create **every required destination folder** (selected,
+discovered, structural — FR8 §3.2), parent-before-child, each tagged with
+recovery markers, then verify each one. **Phase barrier:** no file copy begins
+until scan is complete and every required folder mapping is `VERIFIED`
+(FLATTEN skips this FR entirely — FR6 hands straight to FR12).
+
+## User scenarios
+
+- **Scenario 1 — Tree recreation:** *Given* `College/Projects/*.pdf` selected,
+  *when* the folder phase runs, *then* destination `College` is created under
+  the destination root first, `Projects` inside it — and only then may any
+  file copy start.
+- **Scenario 2 — Lost response:** *Given* a create call timed out after Google
+  created the folder, *when* the lease expires, *then* the worker finds the
+  folder by its `appProperties` markers and adopts it instead of creating a
+  duplicate.
+- **Scenario 3 — One branch fails:** *Given* folder `A` permanently fails,
+  *then* folders/files under `A` become `BLOCKED`, folder `B` still completes,
+  and the migration ends partial — never "completed" (FR14).
+
+## 3. How it is implemented
+
+### 3.1 Marker contract (recovery identity)
+
+Every destination folder create carries `appProperties`:
+`driveshift_migration_id`, `driveshift_source_folder_id`. Identical marking
+convention for files in FR12 (`driveshift_source_entry_id`). Markers are
+private to our OAuth client identity; all recovery searches run **as the
+destination account under the same app identity** that created them.
+
+### 3.2 Create step (per mapping, claimed per FR10)
+
+Claimable only when its expected parent is resolvable *now*: parent is the
+destination root ID, or the parent mapping is already `VERIFIED` (its
+`destination_folder_id` known). Then, as the destination account:
+
+1. **Uncertain check first if `remote_operation_started_at` is set and no
+   destination ID is stored** (a previous attempt may have landed — FR14):
+   search destination by both markers. Exactly one match → validate (§3.3) and
+   adopt. None → proceed to create. Multiple → reconciliation conflict (FR14).
+2. `files.create` with `{name, mimeType: application/vnd.google-apps.folder,
+   parents: [expectedParent]}` — omitting `parents` iff expected parent is the
+   destination root ID (FR7 §3.2). Record `remote_operation_started_at` first.
+3. On success, **immediately persist** `destination_folder_id` + status
+   `CREATED` (CAS lease tx). A crash after this line never re-creates.
+
+### 3.3 Verify step (per mapping; the `FOLDER_VERIFY` sub-phase)
+
+Claimable from `CREATED` (and directly after an adoption). Verification uses
+the create response when it contains all required fields (efficient path,
+D-10); otherwise a targeted `files.get`. Checks — all must pass:
+
+- `id` present (and matches the stored destination ID); not `trashed`.
+- `name` == manifest folder name; `mimeType` == folder MIME.
+- `parents` == expected parent, with absent `parents` ≡ destination root ID
+  (FR7 §3.2 normalisation); `appProperties` markers match when returned.
+
+Pass → `VERIFIED` (+ `verified_at`), stamp this folder's children's expected
+parents (now resolvable) and unblock dependent mappings/files. Fail → per
+FR14 classification (transient → `RETRY_WAIT` with backoff; permanent →
+`FAILED_PERMANENT`, descendants `BLOCKED`, independent branches continue).
+
+### 3.4 Phase barrier (coordinator, FR10 §3.3)
+
+Transition `FOLDER_CREATE/FOLDER_VERIFY → FILE_COPY` in one transaction locking
+the migration row, only when **all** hold: scan `COMPLETED`; every required
+mapping `VERIFIED`; zero mappings in pending/creating/created/verifying/
+retry-wait/failed/blocked. Zero required mappings (e.g. loose root files only)
+satisfies the barrier vacuously *after* scan completion. A failed folder does
+not open the barrier for its subtree — FR12 claims only items whose parent
+mapping is `VERIFIED`, so unaffected branches still copy while the barrier
+for the failed branch holds (final outcome per FR14/FR16 partial rules).
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Create response lost / worker crash post-create | §3.2 step 1 adoption by markers — no duplicate folder (Scenario 2). |
+| E2 | Two folders with the same name under one parent | Legal in Drive; markers + IDs distinguish them. Never dedupe/lookup by name. |
+| E3 | Parent folder deleted at destination mid-phase | Child verify/create gets 404/permission → classified (FR14); parent re-verification fails → subtree blocked, siblings continue. |
+| E4 | Marker search returns eventually-consistent zero hits right after a timeout | FR14 uncertain protocol waits/retries the *search* before any re-create; a fresh create is issued only on a confirmed none. |
+| E5 | Multiple marker matches (earlier bug/race created duplicates) | Stop that mapping as reconciliation-conflict (permanent, reported); never pick one arbitrarily, never create a third. |
+| E6 | Destination quota/permission denied on create | FR14: quota → action-required class; permission → permanent for that subtree. Other branches proceed. |
+| E7 | Source folder renamed/deleted after scan | Manifest snapshot is authoritative (FR6 §3.5): the planned folder is still created from snapshot data; its files' later 404s classify in FR12. |
+| E8 | Empty folder | Mapping created + verified like any other (its content is the folder itself). |
+
+## 5. Acceptance criteria
+
+- [ ] Parent-before-child order holds under concurrent workers (child create
+      never precedes parent `VERIFIED`); roots' creates omit `parents`.
+- [ ] Kill-worker-after-create-before-commit test: recovery adopts the folder
+      by markers; destination contains exactly one folder per mapping.
+- [ ] Barrier test: with any required mapping unverified (pending/retrying/
+      failed/blocked), `FILE_COPY` never starts for its dependent items.
+- [ ] Permanent parent failure blocks exactly its subtree; sibling branches
+      reach `VERIFIED`; migration cannot end `COMPLETED` (FR14/FR16).
+- [ ] Verification rejects wrong name/MIME/parent/trashed responses (mocked
+      adapter tests) and accepts absent-`parents` ≡ root.
+
+## 6. Deferred to later documents
+
+- Mapping-table columns/status transitions → `databaseDesign.md`; create/search
+  request fields → adapter contract (`apiDesign.md` for user-facing retry/manual ops).
+- Retry classification/backoff/attempt budgets → FR14. File-phase execution → FR12.
+
+---
+
+*FR11 written — awaiting bulk review.*
+
+---
+---
+
+# FR12 — File copy phase (destination-authenticated, server-side)
+
+**Traces to:** B-FR11 (2) (`file.copy()` into destination parent, atomic
+success/fail + response verification), B complete-process Phase 2,
+A FR-14 + App-level decision D-01 (approach 1).
+**Depends on:** FR11 barrier (PRESERVE) or FR6 completion (FLATTEN), FR8
+(expected parents), FR10 (claim/lease/limiters).
+**Needed by:** FR13 (verification of copied items), FR15 (cleanup eligibility).
+
+## 1. Requirement
+
+Copy every required manifest **file** to its FR8-planned destination parent,
+using Google's own server-side copy — authenticated as the **destination**
+account, which the user has granted source access (D-01). File bytes never
+pass through DriveShift (D-10). Folders are never copied this way (FR11
+creates them); native Workspace files and binaries copy identically.
+
+## User scenarios
+
+- **Scenario 1 — PRESERVE copy:** *Given* verified destination folders, *when*
+  the file phase runs, *then* each file is copied under its mapped destination
+  parent with migration/source markers attached.
+- **Scenario 2 — FLATTEN copy:** *Given* mode FLATTEN, *when* the file phase
+  runs, *then* every file copies straight into the destination root.
+- **Scenario 3 — Access revoked mid-job:** *Given* a source share is revoked
+  after creation, *when* its copy is attempted, *then* that item fails with a
+  clear permission result while unrelated files continue (FR14).
+
+## 3. How it is implemented
+
+### 3.1 Copy step (per manifest file item, claimed per FR10)
+
+Claimable only when: entry is a non-skipped `FILE`, its expected parent is
+concrete (FR8 §3.3 — root ID or a `VERIFIED` parent mapping), and the worker
+slot + per-account limiter allow (§FR10/FR14). Then, as **destination**:
+
+1. **Uncertain check first** if `remote_operation_started_at` is set and no
+   `destination_entry_id` is stored: marker search (`driveshift_migration_id`
+   + `driveshift_source_entry_id`) — exactly one match → validate & adopt
+   (FR13 checks); none → copy; multiple → reconciliation conflict (FR14).
+2. Record `remote_operation_started_at`, increment attempt (FR14), then call
+   `files.copy(sourceFileId)` with resource `{name: <manifest name>,
+   appProperties: markers}` and `parents: [expectedParent]` — **omitting
+   `parents` when expected parent is the destination root ID** (FR7 §3.2).
+   `supportsAllDrives` follows the Phase-0 spike outcome (default false for
+   My-Drive items; enabled only if shared-with-destination copies require it).
+   Client timeout is long (configurable, default 10 min — large server-side
+   copies are slow); the FR10 heartbeat keeps the lease alive meanwhile.
+3. On response, **immediately persist** `destination_entry_id` + status
+   `COPIED` (CAS tx, before any verification call).
+
+The copy uses the file's *current* Google-side content at copy time — there is
+no source-content snapshot in DriveShift (FR13 edge case covers the fallout).
+
+### 3.2 Phase completion (coordinator)
+
+When every required file item is in a terminal copy outcome — `COPIED`,
+`FAILED_PERMANENT`, `BLOCKED`, or `SKIPPED` (shortcuts) — the coordinator
+transitions to `FILE_VERIFY` (FR13); `FILE_COPY` work for items whose parent
+folder failed never starts (`BLOCKED`, FR11 §3.4). Copy and verification
+outcomes are tracked **separately** on the item (`copy_status` vs
+`verification_status`) — `COPIED` never implies `VERIFIED`.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Timeout/crash after Google copies but before DB commit | Uncertain protocol (§3.1 step 1): marker adoption instead of a duplicate copy (Scenario via FR14). |
+| E2 | Source deleted/trashed between scan and copy | `404` → permanent item failure (`SOURCE_NOT_FOUND`), reported; siblings continue; migration partial (FR14/FR16). |
+| E3 | Destination loses source access (unshare/revoke) | `403 insufficientPermissions` → permanent permission failure for affected items only (FR14); FR9 preflight having passed earlier changes nothing. |
+| E4 | Destination quota exceeded mid-copy | Quota class (FR14): item fails action-required; already-copied files stay; user frees space → manual retry (FR16) resumes the rest. |
+| E5 | Very large file, copy exceeds client timeout | Treated as uncertain (E1), never as failed: heartbeat + marker search on recovery; the server-side copy itself is Google-bound. |
+| E6 | Name collision at destination (same name, same folder) | Legal in Drive; markers/IDs distinguish copies. No renaming, no dedupe-by-name. |
+| E7 | Google-native file (Docs/Sheets/Slides) | Same `files.copy`; no byte-stream, no MD5 expectation downstream (FR13). Permissions/ACLs/comments/revisions are **not** transferred (D-08) — only content + our markers. |
+| E8 | Source file mutated after scan (size/content changed) | Copy still succeeds with current content; FR13 may flag size/md5 mismatch against the FR6 snapshot (its E6) — copying itself does not fail. |
+
+## 5. Acceptance criteria
+
+- [ ] PRESERVE and FLATTEN fixture jobs land every file under its FR8-planned
+      parent with markers present (mocked adapter + one live-spike account pair).
+- [ ] Kill-after-copy-before-commit test: recovery adopts by markers; exactly
+      one destination copy exists per source item.
+- [ ] No copy starts before the FR11 barrier (PRESERVE) or scan completion
+      (FLATTEN); blocked-subtree items never issue a copy call.
+- [ ] Destination identity is provably the caller on every create/copy
+      (adapter unit tests assert credential account = destination, never source).
+- [ ] `COPIED` is persisted before verification; a verification failure never
+      triggers an automatic re-copy without FR13/FR14 rules.
+
+## 6. Deferred to later documents
+
+- Verification checks → FR13. Error taxonomy/backoff/attempts → FR14.
+- Adapter request-field minutiae (`supportsAllDrives` final) → spike record (`apiDesign.md` notes).
+
+---
+
+*FR12 written — awaiting bulk review.*
+
+---
+---
+
+# FR13 — Verification (folders & files)
+
+**Traces to:** B-FR11 (verify returned `id/name/mimeType/Parent` against the
+destination parent from the mapping table; re-check unverified leftovers),
+A FR-15.
+**Depends on:** FR11 (folder verify step), FR12 (`COPIED` items).
+**Needed by:** FR14 (verification failures feed retry policy), FR15 (only
+`VERIFIED` items are cleanup-eligible), FR16 (verified counts/progress).
+
+## 1. Requirement
+
+Independently **verify** what Google reports back for every created folder and
+copied file: the destination object exists, is not trashed, and matches the
+manifest + FR8 plan (name, type, parent, markers, and integrity fields when
+Google provides them). Copy/create success (HTTP 200) is *evidence*, never the
+verdict — verification is a separate, recorded outcome (`verification_status`).
+
+## 3. How it is implemented
+
+### 3.1 When verification runs
+
+- **Folders:** FR11 §3.3 (immediately after create/adopt, as the
+  `FOLDER_VERIFY` step gating children and the barrier).
+- **Files:** after `COPIED`, in the `FILE_VERIFY` phase (coordinator enters it
+  per FR12 §3.2; already-verified items are skipped on resume). The drain loop
+  claims `COPIED` + `verification_status=PENDING` items the same FR10 way.
+- **Efficient path (D-10):** if the create/copy *response* already contains
+  every required field and all checks pass, verify from it — no extra call.
+  Otherwise (or on adoption) do one targeted `files.get` by destination ID.
+  Full destination-tree scans are never used; `appProperties` search exists
+  only for FR14 uncertain recovery.
+
+### 3.2 Checks — files
+
+`files.get` (or response) fields: `id, name, mimeType, size, md5Checksum,
+parents, appProperties, trashed`. Pass requires:
+
+- `id` == stored `destination_entry_id`; `trashed` != true.
+- `name` == manifest name; `mimeType` == manifest source MIME.
+- `parents` == `[expected_destination_parent_id]`, with absent `parents` ≡
+  destination root ID (FR7 §3.2); recorded as `actual_destination_parent_id`.
+- Markers match when returned (`driveshift_migration_id` + source entry ID).
+- **Integrity when Google provides it:** if both snapshot and destination carry
+  `md5Checksum` (binary files), they must be equal; else if both carry `size`,
+  sizes must be equal. Google-native files typically expose neither — that is
+  **not** a failure: they verify on metadata alone (method recorded, below).
+
+### 3.3 Checks — folders
+
+As FR11 §3.3: identity, not trashed, name, folder MIME, expected parent
+(root-normalised), markers when returned. A folder is `VERIFIED` only through
+this step — creates alone never open the barrier.
+
+### 3.4 Outcomes & recording
+
+| Outcome | `verification_status` | `verification_method` | Effect |
+|---|---|---|---|
+| All checks pass (incl. md5/size where available) | `VERIFIED` | `METADATA_CHECKSUM` or `METADATA` | Counts toward progress/completion; cleanup-eligible (FR15) |
+| Recovered via marker search after uncertainty, then checks pass | `VERIFIED` | `RECONCILED` | As above; audit-logged (FR17) |
+| Any check fails | `FAILED` (after FR14 retries for transient causes) | — | Item incomplete → migration cannot be `COMPLETED` (FR16); copy outcome preserved separately |
+
+Eventual-consistency grace: a just-created object whose `files.get` 404s or
+returns stale parents is **retryable** (FR14 short backoff), not failed — only
+repeated mismatch after retries becomes `FAILED`.
+
+### 3.5 Phase completion (coordinator)
+
+`FILE_VERIFY` completes when every required item is `VERIFIED`,
+`FAILED_PERMANENT`, `BLOCKED`, or `SKIPPED` — then `FINALIZE` (FR16 outcome
+derivation; FR15 cleanup approval gate). Folder verification completion is
+subsumed by the FR11 barrier.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Create/copy response omits fields (partial representation) | Fall through to targeted `files.get`; never verify on hope. |
+| E2 | Destination object deleted/trashed externally after copy | `files.get` 404/`trashed=true` → verification retryable-then-failed (FR14); a manual retry re-copies (fresh destination ID), never resurrects the dead one. |
+| E3 | Parent mismatch (object landed elsewhere — e.g. manual move by user mid-job) | Verification `FAILED` with actual parent recorded; no automatic move-back (DriveShift doesn't silently rearrange user-visible state). |
+| E4 | Name/MIME mismatch (Google-side rename race, marker collision) | `FAILED` after retries; reported with expected vs actual in the item detail (FR16). |
+| E5 | Multiple marker matches during adoption | Reconciliation conflict (FR11 E5/FR14): item stays unverified, surfaced for manual resolution — never picks one silently. |
+| E6 | **Source mutated after scan** (size/md5 at destination ≠ FR6 snapshot, because `files.copy` copies *current* content) | Binary integrity mismatch fails verification honestly (reason `SOURCE_CHANGED_OR_COPY_MISMATCH`); retries cannot fix it (no content snapshot exists) → permanent after budget, migration partial. Metadata-only mismatches of *content* are never claimed as byte-verified. |
+| E7 | Native Workspace file with no size/md5 on either side | Metadata-method verification (§3.2) — the UI/report must not claim checksum parity for native files. |
+| E8 | `files.get` rate-limited (429) during verify | FR14 transient retry; verification attempts share the item attempt budget policy (FR14 §3.2). |
+
+## 5. Acceptance criteria
+
+- [ ] Every `VERIFIED` item provably passed name/MIME/parent/marker checks
+      (and md5/size where both sides provide them) — mocked-adapter tests per
+      check, including absent-parents≡root.
+- [ ] `COPIED`/`CREATED` alone never count as verified in progress or outcomes.
+- [ ] Adopted-after-uncertainty items verify via the same checks and record
+      method `RECONCILED`.
+- [ ] A tampered/wrong-parent/wrong-name destination response fails
+      verification and blocks `COMPLETED` (migration ends partial, FR16).
+- [ ] Native files verify by metadata with method recorded; no report claims
+      byte-level verification for them.
+
+## 6. Deferred to later documents
+
+- `verification_method` enum/columns → `databaseDesign.md`; per-item error
+  payloads → `apiDesign.md` (FR16 read shapes).
+- Retry budgets/backoff for verification failures → FR14.
+
+---
+
+*FR13 written — awaiting bulk review.*
+
+---
+---
+
+# FR14 — Retry, failure classification, crash recovery & resumability
+
+**Traces to:** B Retry ("when/how to retry, how many times — 3"?; Cases 1–3:
+API error→retry, success-but-crashed→check destination exists→update DB,
+crashed-nothing-created→check→retry&create; `appProperties` procedure;
+max-retry folder→children `BLOCKED`, file→permanent, migration
+`partially_completed`), A FR-16/FR-17/FR-20.
+**Depends on:** FR10 (leases/scheduler), FR11–FR13 (operation outcomes).
+**Needed by:** FR15 (cleanup retry), FR16 (manual retry endpoint semantics).
+
+## 1. Requirement
+
+Transient Google failures retry automatically with bounded backoff; permanent
+failures fail precisely (item/subtree, never the whole job by default);
+crashes at *any* point resume without duplicating destination objects.
+The browser closing is irrelevant (FR10); the worker dying is routine.
+
+## 2. Decisions (resolving B vs A where they differed)
+
+| Question (B) | Decision |
+|---|---|
+| How many retries? (B: 3 / A: 5) | **`max_attempts = 5`, configurable per operation type** (scan tasks, folder creates, copies, verifications share the mechanism; value stored per unit, default 5). |
+| When to retry? | Only for classes marked *retryable* in §3.1 — never blind-retry permission/not-found/invalid-request failures. |
+| How (uncertain outcomes)? | B Cases 2–3 unified into the §3.3 protocol: **search by markers before any repeat create/copy**; adopt exactly-one, retry-create on none, stop-and-report on multiple. |
+
+## 3. How it is implemented
+
+### 3.1 Failure classification (adapter-normalised, applied everywhere)
+
+| Class | Google signals | Handling |
+|---|---|---|
+| `TRANSIENT_SERVER` / network reset / DNS | 500/502/503/504, connection errors | Retryable (backoff §3.2) |
+| `RATE_LIMIT` | 429; 403 with reason `userRateLimitExceeded`/`rateLimitExceeded` | Retryable, honoring `Retry-After` |
+| `AUTH_EXPIRED` | 401 | Refresh token once (FR2), retry the call **without consuming an attempt**; if refresh fails → account `REAUTH_REQUIRED`, units park `RETRY_WAIT` (no hot loop) |
+| `PERMISSION_DENIED` | 403 `insufficientPermissions`/`doesNotHavePrivilege`/sharing revoked | **Permanent** for that item/subtree; reported with the likely fix (share/scope) |
+| `QUOTA_EXCEEDED` | 403 `storageQuotaExceeded` (destination) | Action-required: item `FAILED_PERMANENT` (quota class) — *not* auto-retried into a wall; manual retry after freeing space (FR16) is the path |
+| `NOT_FOUND` | 404 (source gone / destination parent gone) | Permanent for that unit (subtree effects per FR11) |
+| `INVALID_REQUEST` | 400 (bad parent/metadata) | Permanent until the *plan/request* is corrected — effectively a bug/quarantine class, surfaced loudly |
+| `NETWORK_UNCERTAIN` | Timeout/crash after request sent, lease expired mid-call | §3.3 protocol — never classified as plain failure |
+| `RECONCILIATION_CONFLICT` | >1 marker match (§3.3) | Permanent, manual resolution only |
+
+Classification keys off HTTP status **and** Google error `reason` where present
+(403 rate-limit vs permission is the load-bearing distinction).
+
+### 3.2 Retry scheduling (no worker sleeping)
+
+Per failed attempt: `attempt_count++`, `last_error_code/message`, and if
+retryable and attempts remain → status `RETRY_WAIT`,
+`next_retry_at = now + delay` where
+`delay = min(1s × 2^(attempt−1), 120s) + jitter`, raised to any
+`Retry-After` hint. The worker **never sleeps holding a slot** — it acks and
+the FR10 recovery scheduler re-wakes the migration when due. Attempts
+exhausted → `FAILED_PERMANENT` (+ subtree `BLOCKED` for folders, §3.4).
+`attempt_count` increments per *external operation attempt* (create/copy/get/
+list page), not per internal auth refresh (§3.1 `AUTH_EXPIRED`).
+
+### 3.3 Uncertain-outcome protocol (B Cases 2–3, generalised)
+
+Applies whenever a create/copy may have landed remotely but no destination ID
+is stored (`remote_operation_started_at` set, worker crashed/timed out, or
+lease expired mid-call — FR10):
+
+1. **Search first** (destination account, our app identity) by
+   `driveshift_migration_id` + source marker. For very recent uncertainties
+   a first search may miss an eventually-consistent object — schedule one
+   `RETRY_WAIT` re-search (~30 s) before concluding "none".
+2. **Exactly one match** → run FR13 checks against it; pass → adopt its ID,
+   mark verified path; fail checks → treat as that item's verification failure.
+3. **None** → safe to issue the create/copy again (next attempt).
+4. **Multiple** → `RECONCILIATION_CONFLICT`: stop, report every candidate ID;
+   a human/manual retry (FR16) decides — the system never guesses and never
+   creates a third copy.
+
+### 3.4 Consequences & resumability
+
+- **Folder permanent failure:** mapping + its manifest folder item →
+  `FAILED_PERMANENT`; all dependent descendant folders/files → `BLOCKED`
+  (recorded reason `BLOCKED_BY_PARENT_FAILURE`); independent branches continue.
+  Manual retry of the folder (FR16) re-runs it; on verification, blocked
+  descendants auto-unblock (statuses reset to claimable by the coordinator).
+- **File permanent failure:** item only; everything else continues.
+- **Scan task failure:** FR6 `INCOMPLETE` semantics (job cannot proceed on a
+  partial inventory; retry resumes from the last committed page checkpoint —
+  token-invalid restart-from-page-1 is the one classified retry that resets a
+  *checkpoint*, never counts).
+- **Crash recovery:** FR10 leases expire → units return claimable; units with
+  `remote_operation_started_at` set and no destination ID enter §3.3 *before*
+  any repeat call; `COPIED`/`VERIFIED` units are skipped forever.
+- **Account-level auth death** (`REAUTH_REQUIRED`): claiming pauses for units
+  needing that account (they stay pending, not failed); reconnect (FR2)
+  re-wakes via the FR10 scheduler's stalled-work scan.
+- **Manual retry (endpoint in FR16):** resets *selected* units (or all
+  retryable/failed units of a migration) — uncertain units always go through
+  §3.3 first; folder retries run parent-first and only then unblock children;
+  nothing is reset indiscriminately.
+
+### 3.5 Final outcomes (feeds FR16)
+
+`COMPLETED` = all required items verified. `PARTIALLY_COMPLETED` = processing
+finished (no claimable work remains) with ≥1 required item
+failed/blocked/unverified. `FAILED` = job-level catastrophe (e.g. scan never
+completable, account unusable from the start). `AWAITING_APPROVAL` /
+`ACTION_REQUIRED` / `PAUSED` are non-terminal states along the way (FR15/FR16).
+A job with unresolved required items is **never** labelled `COMPLETED`.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Crash between Google success and DB commit (B Case 2) | §3.3 adoption — destination exists once, DB catches up. |
+| E2 | Crash before the Google call is even sent (B Case 3) | No remote marker → §3.3 search returns none → clean retry. |
+| E3 | Lease expires during a slow-but-healthy copy | Heartbeat (FR10) normally prevents this; if another worker claims, CAS + marker search prevent duplicates (§3.3). Slow ≠ failed, ever. |
+| E4 | 403 that is actually rate-limiting | Reason-based classification (§3.1) retries it; misclassifying as permanent would fail healthy jobs — reason parsing is unit-tested with fixtures. |
+| E5 | `Retry-After` larger than backoff (or HTTP-date form) | Delay = max(backoff+jitter, hint); absurd hints capped at a config ceiling (default 10 min) with the cap logged. |
+| E6 | Refresh rotates while another worker refreshes same account | FR2 single-flight + CAS token store; a losing refresh re-reads the stored token instead of overwriting. |
+| E7 | Manual retry clicked while background retries are pending | Idempotent reset under the migration lock; already-claimable units simply become claimable — no double-claim (FR10 protocol). |
+| E8 | Folder manually retried but parent still failed | Validation refuses (parent must verify first, FR11) — retry requests are dependency-checked, not blindly honoured. |
+| E9 | Destination quota freed mid-job | `QUOTA_EXCEEDED` items stay failed until manual retry (FR16) — deliberate: auto-retrying into a full quota burns attempts pointlessly. |
+
+## 5. Acceptance criteria
+
+- [ ] Fault-injection tests (mocked adapter): each §3.1 class yields the table's
+      handling — esp. 403-reason split (rate-limit retries, permission doesn't).
+- [ ] Crash-at-every-point matrix (before call / mid-call / post-success
+      pre-commit / post-commit pre-ack) resumes with **zero** duplicate
+      destination folders/files and zero lost units.
+- [ ] Uncertain protocol: exactly-one adopts, none re-creates (after re-search),
+      multiple stops as conflict with all candidate IDs reported.
+- [ ] Backoff never sleeps a worker slot; `RETRY_WAIT` units execute only after
+      `next_retry_at` (scheduler-driven), attempts cap at 5 (configurable).
+- [ ] Folder permanent failure blocks exactly its subtree; manual retry path
+      unblocks children only after the parent verifies; partial outcomes are
+      never reported `COMPLETED`.
+
+## 6. Deferred to later documents
+
+- Manual-retry/pause/cancel endpoint shapes → FR16 + `apiDesign.md`; attempt/
+  lease/`next_retry_at` columns & indexes → `databaseDesign.md`.
+- Circuit-breakers / adaptive concurrency / multi-worker fairness → future scale-out.
+
+---
+
+*FR14 written — awaiting bulk review.*
+
+---
+---
+
+# FR15 — Source cleanup (approval-gated trash)
+
+**Traces to:** B-FR12 (cleanup over `selection_type = SELECTED` items;
+false/true/verified per item), B feature 1 ("with user consent delete the
+source file"), A FR-23.
+**Depends on:** FR13 (`VERIFIED` + destination IDs), FR2 (source credential —
+see scope note §3.3).
+**Runs:** after FR13 completion, via the `SOURCE_CLEANUP` phase (FR10).
+
+## 1. Requirement
+
+Optionally **trash** (never permanently delete) source items *after* their
+destination copies are verified — only with explicit, recorded user approval,
+only for eligible items, and never automatically. Default is `KEEP_SOURCE`:
+if the user does nothing, nothing is ever removed from the source.
+
+## User scenarios
+
+- **Scenario 1 — Keep (default):** *Given* a completed migration, *when* the
+  user closes the result page without acting, *then* source items remain
+  untouched indefinitely.
+- **Scenario 2 — Trash selected roots:** *Given* verified copies, *when* the
+  user approves "trash source" for the migration, *then* the selected source
+  files/folders are trashed (recoverable from Drive trash), bottom-up, and each
+  item's cleanup state is reported.
+- **Scenario 3 — Ineligible item:** *Given* a selected file owned by someone
+  else, *when* cleanup runs, *then* that file is kept and reported
+  `NOT_OWNED` — cleanup never trashes other people's content.
+
+## 3. How it is implemented
+
+### 3.1 Approval gate (before any trash call)
+
+On reaching the end of verification the migration enters `AWAITING_APPROVAL`
+(FR16 derives this state) with cleanup intent from creation (`KEEP_SOURCE`
+default). The approval action (endpoint in `apiDesign.md`, semantics here):
+
+1. Validates the caller owns the migration and the migration is in a
+   cleanup-eligible state (`COMPLETED`, or `PARTIALLY_COMPLETED` — partial
+   jobs may still clean up their *verified* subset, explicitly scoped).
+2. Records **one immutable approval** per migration: actor (`user_id`),
+   action (`KEEP_SOURCE`/`TRASH_SOURCE`), timestamp, and the **item-ID scope
+   snapshot** (eligible IDs computed at approval time, §3.2 — later manifest
+   changes cannot widen it). `KEEP_SOURCE` is terminal for cleanup purposes.
+3. `TRASH_SOURCE` transitions the migration to `SOURCE_CLEANUP` and wakes the
+   worker (FR10 outbox). No approval ⇒ no cleanup, ever — including on
+   retries/resumes of the migration itself.
+
+### 3.2 Eligibility (per item, re-validated immediately before execution)
+
+An item is trash-eligible **iff all** hold — checked live at cleanup time,
+not trusted from scan-time metadata:
+
+- It is within an approved **selected root's** scope (the root itself, or a
+  descendant of a selected folder) — `STRUCTURAL` ancestors are **never**
+  eligible (they may contain unmigrated siblings);
+- `verification_status = VERIFIED` with a `destination_entry_id` (FR13);
+- Live source check (`files.get` as source): not already trashed, **`ownedByMe`**
+  (or `capabilities.canTrash`/`canDelete` permits), and still the same item ID.
+
+Cleanup operates on the approved scope *bottom-up* (deepest files/folders
+first, selected roots last) — see §3.3 folder rule. Per-item tri-state is
+recorded on the manifest row (`cleanup_status`): the B-FR12 false/true/verified
+idea made precise as `NOT_STARTED → PENDING → COMPLETED | FAILED | SKIPPED`
+(with `SKIPPED` + reason: `NOT_OWNED`, `NOT_VERIFIED`, `STRUCTURAL`, …).
+
+### 3.3 Execution
+
+For each eligible item, deepest-first, as the **source** account:
+`files.update(trashing: trashed=true)` (trash, not delete — Drive retains it
+in the source trash, restorable by the user in Drive UI). Then confirm via the
+update response/`files.get` (`trashed=true`) before marking `COMPLETED`.
+**Folder rule:** a selected folder is trashed only when every non-skipped
+descendant in scope has been cleaned or was already ineligible-owned-by-others
+*and* is reported as remaining — if any descendant remains unverified or
+not-cleaned, the folder itself is `SKIPPED` (`FOLDER_NOT_EMPTY_AFTER_CLEANUP`)
+rather than cascading a trash over content DriveShift didn't verify. Failures
+(per-item FR14 classification) mark that item `FAILED` and continue with
+independents; the migration's final outcome stays as FR16 derived it, with
+cleanup results reported alongside.
+
+### 3.4 Scope requirement (source write access)
+
+Trashing needs a write-capable source token — a source-intent connection
+holds only `drive.readonly` (FR2). So before execution the worker checks the
+source account's **granted** scopes: lacking trash capability ⇒ cleanup parks
+in `ACTION_REQUIRED` ("reconnect source account with write access to enable
+cleanup") with **zero** trash calls made; the user either upgrades scopes
+(FR2 reconnect — note the *effective-token* consequence in FR2 §3.2) or leaves
+sources kept. Approval intent is preserved either way.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | User never approves / approves KEEP | No source mutation of any kind; migration remains readable in history (FR16). |
+| E2 | Item deleted from source between verification and cleanup | Live check sees 404/already-trashed → `SKIPPED (ALREADY_GONE)`, counted as done-enough, not a failure. |
+| E3 | Partial migration (some items failed) | Only the verified subset within approved scope is eligible; failed/blocked items are kept and reported — cleanup never expands to "clean everything". |
+| E4 | Selected folder contains a file owned by someone else | That file: `SKIPPED (NOT_OWNED)` and remains; per §3.3 the folder root is also kept if it still contains it (`FOLDER_NOT_EMPTY_AFTER_CLEANUP`) — user can finish manually in Drive. |
+| E5 | Approval recorded, then user disconnects source account | Execution parks `ACTION_REQUIRED` (FR2/FR14 auth-death semantics); nothing trashed until reconnect + resume. |
+| E6 | Double approval / approval after cleanup started | One immutable approval per migration: second POST is a conflict/no-op returning the recorded decision; execution scope never changes mid-run. |
+| E7 | Trash call succeeds remotely but response lost | FR14 uncertain pattern: re-`get` by ID (trash is idempotent — already-trashed reads as success), never blind-repeat into a different op. |
+| E8 | Structural ancestor of a loose file | Never eligible (§3.2) even though its migrated descendant is cleaned — unselected siblings in that folder stay untouched by construction. |
+
+## 5. Acceptance criteria
+
+- [ ] Without an explicit recorded `TRASH_SOURCE` approval, zero source
+      mutations occur under any retry/resume path (test: full job + restarts).
+- [ ] Approved cleanup trashes exactly the eligible set (§3.2), bottom-up,
+      each confirmed `trashed=true`, per-item states visible in FR16 reports.
+- [ ] Not-owned, unverified, structural, and non-empty-folder cases are kept
+      and reported with the §3.2/§3.3 reasons — never trashed.
+- [ ] Sources connected read-only park cleanup in `ACTION_REQUIRED` with zero
+      trash calls until a scope upgrade; upgrade then completes the *same*
+      approved scope.
+- [ ] Nothing is permanently deleted anywhere in this flow (trash-only; no
+      `files.delete` call exists in the cleanup code path).
+
+## 6. Deferred to later documents
+
+- Approval/outbox-cleanup columns, scope snapshot format → `databaseDesign.md`;
+  approval endpoint payload/errors → `apiDesign.md` (FR16 surface).
+- Permanent-delete option, auto-revoke of shares after cleanup → future (out of MVP by design).
+
+---
+
+*FR15 written — awaiting bulk review.*
+
+---
+---
+
+# FR16 — Progress, history, controls (pause/resume/cancel/retry) & audit read
+
+**Traces to:** B-FR14 (progress tracking), B-FR15 (history), B features 4–5
+(resume after interruption; cancel keeps destination uploads & source intact),
+A FR-21/FR-22 + read endpoints (A §6.5/§6.6).
+**Depends on:** FR9–FR15 (all state writers). **Consumes:** FR17 audit writes.
+
+## 1. Requirement
+
+Everything the user needs to *see and steer* a migration: its durable progress
+(derived from PostgreSQL counts, never worker memory), history, per-item
+results with safe error detail, audit timeline, and the cooperative controls
+pause / resume / cancel / manual-retry / cleanup-approval (FR15 writes the
+approval; the endpoint mechanics live here).
+
+## User scenarios
+
+- **Scenario 1 — Progress:** *Given* a running job, *when* the user opens its
+  detail page, *then* phase, verified/total counts, failures, and warnings
+  refresh every few seconds without a page reload.
+- **Scenario 2 — Cancel:** *Given* a running job, *when* the user cancels,
+  *then* no new items are claimed; what already reached the destination stays,
+  the source is untouched, and the job ends `CANCELLED` once in-flight work
+  settles (B feature 5).
+- **Scenario 3 — Fix and retry:** *Given* a partial job whose folder failed on
+  permissions, *when* the user fixes sharing and retries that item, *then*
+  only the failed subtree re-runs (parent-first) — verified items are untouched.
+
+## 3. How it is implemented
+
+### 3.1 Read model (all ownership-scoped; shapes in `apiDesign.md`)
+
+| Surface | Behaviour |
+|---|---|
+| `GET /api/v1/migrations` | Caller's history, newest first; filter by status + date range; paginated. Terminal and active jobs alike. |
+| `GET /api/v1/migrations/{id}` | Summary: status/phase/scan status, mode, accounts (IDs + emails), **progress block** (§3.2), warnings (FR9 §3.3), timestamps, cleanup state. Another user's ID → `404`. |
+| `GET /api/v1/migrations/{id}/items` | Paginated manifest items: source name/path hints, type, copy/verification/cleanup statuses, attempts, destination ID, safe error `{code, message}` (provider detail normalised — never raw Google payloads/tokens). Filters: type, status, text search. |
+| `GET /api/v1/migrations/{id}/audit` | Paginated audit timeline (§3.4/FR17). |
+
+Endpoints are pure reads of PostgreSQL (no Google calls): they work during
+Google outages and after worker death, showing the last durable truth.
+
+### 3.2 Progress derivation
+
+Counts are computed from manifest rows (`COUNT/SUM` grouped by statuses) at
+read time — workers maintain denormalised counters transactionally (FR6) for
+cheap summaries, but reads never *trust* a counter over the rows.
+
+- **During scan:** percent is not shown as a misleading single number — the UI
+  shows "discovering… N items found" from live counts (denominator unknown).
+- **After scan:** `percent = verified_required / total_required_required` where
+  required = non-`SKIPPED` folder+file items, broken out as
+  files-verified/files-total and folders-verified/folders-total, plus
+  failed/blocked/pending counts. Denominator changes once (scan completion)
+  and is then fixed — the response marks `scanComplete` so the UI can explain.
+- Frontend polls the detail endpoint every **3–5 s** only while the job is
+  non-terminal and the tab is visible; polling aborts stale responses
+  (FR4 concurrency discipline), stops at terminal states. SSE is deferred.
+
+### 3.3 Controls (all POST, session+ownership, state-validated)
+
+Mechanism for every control: one transaction locks the migration row,
+validates the transition, writes flags/audit (FR17), inserts an outbox wakeup;
+the FR10 worker observes flags **before each claim**.
+
+- **Pause** (`POST …/pause`, non-terminal only): sets `PAUSED`+`paused_at`.
+  Workers stop claiming new units; in-flight calls finish and persist (or go
+  through FR14 uncertain handling), then the job idles. Resume later continues
+  exactly from durable state.
+- **Resume** (`POST …/resume`, from `PAUSED`/`ACTION_REQUIRED`): clears the
+  pause/blocker state back to a claimable status (`QUEUED`→worker picks current
+  phase) and publishes a wakeup. Blocked-by-auth resumes only succeed once FR2
+  status is `ACTIVE` again.
+- **Cancel** (`POST …/cancel`, non-terminal only): sets `cancel_requested_at`.
+  Workers stop claiming; an in-flight Google call is allowed to settle and its
+  outcome persisted/reconciled (FR14 — cancel never manufactures an uncertain
+  unit); the coordinator then finalises `CANCELLED` (phase `DONE`) once no
+  leases are live. **Already-copied destination items stay** (no auto-delete),
+  **source is untouched**, cleanup never runs. Completed jobs → conflict error.
+- **Manual retry** (`POST …/retry`): body selects item IDs or "all retryable"
+  (FR14 §3.4 semantics): uncertain units reconcile first, failed folders run
+  parent-first, blocked descendants unblock only on parent verification, and
+  the server re-checks each unit's current status/dependencies before resetting
+  it — retry is never a blanket reset. (FR15 cleanup retries reuse the same
+  endpoint pattern scoped to cleanup-failed items after approval.)
+- **Cleanup approval:** `POST …/approval` — semantics in FR15 §3.1; this FR
+  owns its place among the controls (same lock/validate/audit/wakeup pattern).
+
+Invalid transitions (pause a completed job, resume a running one, retry a
+verified item) → conflict responses with the current state named (`apiDesign.md`).
+
+### 3.4 Audit read side
+
+`GET …/audit` returns the append-only event stream written by FR17
+(`migration.created`, scan/folder/file events summarised per unit, retries,
+permanent failures, pause/resume/cancel, manual retries, approvals, cleanup
+actions) — actor (`user`/`system`), timestamps, safe details (IDs, counts,
+error codes; never tokens/content). Retention/purge is FR17's concern; reads
+here are paginated newest-first with an action filter.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Poll response arrives out of order (slow network) | Frontend sequence-guards (FR4 discipline): only the newest poll renders; terminal state stops polling permanently. |
+| E2 | Pause clicked while a copy is mid-flight | The call settles and persists (or reconciles via FR14), *then* the job idles — no half-claimed limbo. |
+| E3 | Cancel clicked while leases are live on other workers | Coordinator waits for lease expiry/reconciliation before `CANCELLED`; meanwhile status reads `cancel requested` (derived from `cancel_requested_at`) so the UI is honest. |
+| E4 | Resume a job whose account was disconnected meanwhile | Rejected with reconnect guidance (FR2); job stays parked, nothing is claimed against a dead credential. |
+| E5 | Manual retry of a `BLOCKED` child whose parent is still failed | Refused with the parent named (§3.3); retrying the parent is the offered path. |
+| E6 | Progress read during FR6 scan (denominator unknown) | Scan-phase presentation (§3.2) — never a percentage over a partial total. |
+| E7 | Item error messages containing provider internals | Normalised `{code, message}` only (FR14 classes + plain-language fix hint); raw Google error bodies never reach the client. |
+| E8 | Control POSTs racing each other (pause+cancel double-click) | Row-lock serialisation: first valid transition wins, later ones get conflict responses naming current state — idempotent double-clicks of the *same* control are safe no-ops. |
+
+## 5. Acceptance criteria
+
+- [ ] Detail/history/item/audit reads are accurate after worker death, browser
+      closure, and Google outages (DB-only); cross-user IDs → `404`.
+- [ ] Progress numbers always equal manifest-row truth (chaos test: kill worker,
+      counters == row counts); no percent shown before scan completes.
+- [ ] Pause→resume and cancel behave per §3.3 incl. in-flight settle; cancel
+      leaves destination as-is and source untouched; completed jobs refuse controls.
+- [ ] Manual retry re-runs exactly the selected eligible units (parent-first,
+      dependency-checked); verified items are never reset by retry.
+- [ ] Polling stops at terminal states and never renders stale responses.
+
+## 6. Deferred to later documents
+
+- Wire shapes, filter params, error codes → `apiDesign.md`.
+- Outcome derivation details (status from counts) → coordinator rules in FR14 §3.5/FR15; columns → `databaseDesign.md`.
+- SSE/live push, progress webhooks → future.
+
+---
+
+*FR16 written — awaiting bulk review.*
+
+---
+---
+
+# FR17 — Audit, observability, security & operations
+
+**Traces to:** A FR-24 (audit/observability), A §9 (security), A §11
+(deployment/operations), B (implicit: tokens in PostgreSQL must be encrypted;
+retry/verification history must be inspectable).
+**Cross-cutting:** applies to FR1–FR16; this FR is the consolidating contract
+(indexed here so nothing is "someone else's problem").
+
+## 1. Requirement
+
+Every meaningful action is **auditable**, every subsystem is **observable**,
+secrets are **protected**, and the system is **operable** (deployable, healthy,
+recoverable) — with the MVP footprint kept lean per D-10 (no extra infra
+beyond PostgreSQL + RabbitMQ).
+
+## 3. How it is implemented
+
+### 3.1 Audit log (append-only)
+
+One `audit_logs` writer used by API + worker (columns in `databaseDesign.md`;
+read surface FR16 §3.4). Events: sign-in/sign-out (FR1), account
+connect/reconnect/validate/disconnect + auth failures (FR2), migration
+created, scan completed/incomplete, folder/file verified milestones (batched
+where per-item would explode volume — *summaries* with counts, plus per-item
+rows only for failures/retries), permanent failures, manual retries,
+pause/resume/cancel, cleanup approval + per-item cleanup outcomes, and
+idempotency conflicts. Each row: actor (`user:<id>` / `system:<component>`),
+action, migration/item/account IDs where relevant, `request_id`, safe `details`
+JSON (counts, error codes, statuses). **Never** logged: access/refresh tokens,
+auth codes, OAuth `state`/cursor secrets, file contents/preview bytes, raw
+provider error bodies. Rows are insert-only (no update/delete paths in app code).
+
+### 3.2 Structured logging
+
+Single-line JSON logs (Go `log/slog`) from API and worker with correlation
+fields on every line where applicable: `request_id`, `user_id` (hashed in
+error paths if needed), `migration_id`, `item_id`, `account_id` (UUID, never
+email in metrics labels — logs may carry email only in auth events at debug),
+`operation`, `attempt`, `provider_status`, `error_code` (FR14 class).
+Redaction helper strips `Authorization`, token/code/state params, and signed
+cursor values from any URL/error string before logging. Levels: `ERROR` =
+job/item permanent failures, auth deaths, DLQ arrivals; `WARN` = retries,
+lease expiries, conflicts; `INFO` = lifecycle transitions; `DEBUG` = adapter
+call timing (off in production by default).
+
+### 3.3 Metrics (Prometheus, bounded cardinality)
+
+Exposed at `GET /metrics` on the API (network/token-protected in production)
+and the worker health listener (FR10 §3.5). Labels only from small enums —
+**never** user/migration/item IDs, file names, or emails:
+
+| Metric | Why |
+|---|---|
+| `driveshift_migration_jobs_inflight{phase,status}` / terminal counters by outcome | Derive health + FR16 outcomes |
+| `driveshift_outbox_pending` | Publisher/broker stalls (FR10 E2) |
+| `driveshift_queue_depth` (sampled) / DLQ arrivals | RabbitMQ pressure, poison (FR10 E6) |
+| `driveshift_drive_api_requests_total{operation,status,reason}` + duration histogram | Google quota/latency truth (FR14 classes) |
+| `driveshift_item_attempts_total{operation,error_code}`, `…_permanent_failures_total`, `…_retries_total` | Failure patterns per FR14 |
+| `driveshift_lease_expired_total`, `driveshift_uncertain_reconciled_total{outcome}` | Crash/recovery behaviour (FR10/FR14) |
+| `driveshift_worker_up`, process/go runtime defaults | Liveness of the long-running binary |
+
+Alertable thresholds (runbook §3.6): outbox pending age, DLQ growth, lease-expiry
+spike, drive 429/5xx rate, `REAUTH_REQUIRED` account count.
+
+### 3.4 Security controls (consolidated checklist)
+
+- **Transport:** HTTPS everywhere (dev loopback exception per FR1 E13);
+  HSTS at the deployment edge in production; strict CORS to the known frontend
+  origin(s) only.
+- **Secrets:** OAuth client secret, `TOKEN_ENCRYPTION_KEY`, session/cursor keys,
+  DB/RabbitMQ credentials come from env/secret manager — never in code, images,
+  or the frontend bundle (FR1 §3.4, FR2 §3.1). Token encryption at rest is
+  AES-256-GCM + AAD (FR2); key rotation = re-encrypt job (future procedure,
+  schema carries versions — `databaseDesign.md`).
+- **Authorisation:** every endpoint session-scoped (FR1); every handler query
+  ownership-filtered; cross-user IDs → `404` (FR16). OAuth `state`+PKCE on all
+  Google flows (FR1/FR2); callbacks validate single-use state (FR2 connect also
+  binds user/session).
+- **CSRF:** Origin validation on state-changing requests + cookie flags
+  (FR1 §3.2 rule 10) — SameSite is a backstop, never the whole defence.
+- **Rate limiting:** per-IP/user limits on auth-adjacent and abuse-prone
+  endpoints — sign-in start, account connect, preview, search, migration
+  create, manual retry (values in `apiDesign.md`). Google-side limiting is
+  FR14's job; this is *our* abuse surface.
+- **Preview/SSRF:** upstream is only the fixed Google Drive API host;
+  `webViewLink` values are returned as data, never fetched server-side;
+  preview caps/Range rules (FR4 §3.6) bound bandwidth/memory.
+- **Data minimisation:** logs/metrics carry no file contents or tokens (§3.1/3.3);
+  DB stores IDs + selective metadata only (D-10).
+
+### 3.5 Deployment & configuration (MVP)
+
+| Piece | MVP choice |
+|---|---|
+| Local dev | `docker compose`: PostgreSQL + RabbitMQ (+ Mailpit-like nothing — no mail in MVP); Go API/worker and Next.js run on host for hot reload (bind env `DATABASE_URL`/`RABBITMQ_URL` to compose ports) |
+| Frontend | Next.js (Vercel or any static/SSR host later); requires **no** secrets |
+| Go API | Stateless HTTP process; multiple replicas safe (FR10 E9) |
+| Go worker | Long-running consumer + scheduler process; **never** serverless/Vercel functions (FR10) |
+| PostgreSQL | Managed in production with automated backups/PITR; local volume is disposable dev state |
+| RabbitMQ | Managed or containerised; durable queues/messages, publisher confirms (FR10) |
+
+Config is env-only (full key list in `apiDesign.md`/ops runbook): app env +
+bind addresses, public/frontend base URLs, `DATABASE_URL`, `RABBITMQ_URL` +
+queue names, Google client ID/secret + redirect URIs + scope sets (FR2 §3.2
+spike outcome), `TOKEN_ENCRYPTION_KEY`, `SESSION_SECRET`/cursor key, worker
+concurrency + per-account limiter, lease/heartbeat durations, retry base/max/
+attempts, preview caps, poll/recovery intervals, log level, retention days.
+Health: API `/health/live` (process) vs `/health/ready` (DB reachable);
+worker equivalents per FR10 §3.5 — liveness must not fail on Google/RabbitMQ
+outages that readiness would already report.
+
+### 3.6 Retention, backup & runbook triggers
+
+- **Retention:** terminal migrations' manifest/outbox rows and audit details
+  are purgeable by a config-driven sweeper (`RETENTION_DAYS`, **default off in
+  local MVP**; production recommended 90 days) — purge deletes *our* records,
+  never Drive/Gdrive objects, and never rows for non-terminal jobs, approvals
+  under dispute, or accounts still connected. Disconnected accounts' rows
+  follow FR2 soft-disconnect (kept for history FKs until retention purge).
+- **Backups:** PostgreSQL PITR is the recovery story (it is the source of
+  truth — FR10); RabbitMQ needs no backup (durable + outbox + DB re-wake).
+  Restore drills = restore DB, start API+worker, confirm stalled jobs resume.
+- **Runbook triggers:** outbox pending age > 5 min (broker/publisher), DLQ
+  arrivals > 0 (inspect poison, FR10 E6), lease-expiry spike (worker health),
+  Drive 429 rate (concurrency config), mass `REAUTH_REQUIRED` (Testing-mode
+  7-day expiry, D-06 — expected weekly in dev; user-comms, not an outage).
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Log line would contain a token (provider error echoing headers/URL) | Redaction helper (§3.2) is applied at the adapter boundary; acceptance grep tests feed poisoned errors through log capture. |
+| E2 | Metrics cardinality explosion (per-file labels) | Label allowlist (§3.3) enforced in code review + metric definitions; names/IDs/emails are structurally unlabelable. |
+| E3 | RabbitMQ/Postgres down at boot | Readiness fails, liveness stays up; processes retry with backoff (FR10 E2) rather than crash-looping the orchestrator. |
+| E4 | Clock skew on token/JWT expiry checks | Small leeway (FR1 E12); all durable scheduling uses DB-server time (FR10 E8). |
+| E5 | Retention sweeper races a manual retry on an old job | Sweeper only purges *terminal, past-retention* rows under the migration lock; manual retry takes the same lock (FR16) — one of them wins, the other sees a clean conflict. |
+| E6 | `/metrics` exposed publicly | Bind protection is deployment config (network policy or bearer env); documented as required-in-production in the runbook, not optional. |
+| E7 | Encryption-key rotation mid-flight | Versioned keys (§3.4): decrypt tries the row's version, new writes use current; rotation job re-encrypts (FR2 future procedure) — leases/retries unaffected. |
+
+## 5. Acceptance criteria
+
+- [ ] A full lifecycle (sign-in → connect → migrate → partial failure → retry →
+      approve cleanup) produces a complete, token-free audit trail retrievable
+      via FR16; poisoned-secret grep tests pass on logs.
+- [ ] Dashboards/alerts can be built from §3.3 metrics alone (outbox age, DLQ,
+      lease expiries, Drive error rates) with no per-user/per-file series.
+- [ ] `docker compose up` brings Postgres+RabbitMQ; API+worker boot against
+      them, pass live/ready checks, and a stock job completes end-to-end locally.
+- [ ] Killing Postgres/RabbitMQ/Google-simulated outages degrade per FR10/FR14
+      (no data loss, no crash-loops, readiness reflects reality).
+- [ ] No secret appears in frontend bundles, images, logs, metrics, or audit
+      details (release checklist grep); retention-off default confirmed locally.
+
+## 6. Deferred to later documents
+
+- Audit/metrics/config *schemas and key lists* → `databaseDesign.md` / `apiDesign.md` + ops runbook.
+- OpenTelemetry tracing, alertmanager rules, multi-region — future scale-out (FR10 §6).
+- KMS-backed keys, audit archival to object storage — future hardening.
+
+---
+
+*FR17 written — awaiting bulk review. All 17 FRs now drafted (FR1–FR10 finalized, FR11–FR17 awaiting review). Next after review: complete end-to-end flow, then `databaseDesign.md` and `apiDesign.md`.*
