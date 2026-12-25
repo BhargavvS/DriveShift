@@ -123,10 +123,24 @@
   }
   body {
     @apply bg-background text-foreground;
+    letter-spacing: -0.005em;
   }
   html {
     @apply font-sans;
   }
+}
+
+/* Collapsed (icon rail) sidebar: centre the New-migration "+" tile exactly
+   like the logo tile above it, overriding button-variant padding. */
+[data-collapsible="icon"] [data-new-migration="true"] {
+  width: 2rem;
+  height: 2rem;
+  margin-inline: auto;
+  padding: 0;
+  justify-content: center;
+}
+[data-collapsible="icon"] [data-new-migration="true"] svg {
+  margin-inline: auto;
 }
 
 @layer utilities {

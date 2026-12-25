@@ -60,6 +60,7 @@ import {
   driveTree,
   findItem,
   formatBytes,
+  isStorageFull,
   saveUserMigration,
   storagePercent,
   type Account,
@@ -92,7 +93,9 @@ export default function MigratePage() {
     accounts.find((a) => a.canSource)?.id ?? accounts[0].id,
   );
   const [destId, setDestId] = useState(
-    accounts.find((a) => a.canDestination && a.id !== sourceId)?.id ?? "",
+    accounts.find(
+      (a) => a.canDestination && a.id !== sourceId && !isStorageFull(a),
+    )?.id ?? "",
   );
   const [mode, setMode] = useState<"PRESERVE" | "FLATTEN">("PRESERVE");
   const [cleanup, setCleanup] = useState<"KEEP_SOURCE" | "TRASH_SOURCE">("KEEP_SOURCE");
@@ -110,14 +113,19 @@ export default function MigratePage() {
     accounts.find((a) => a.id === sourceId && !disconnectedIds.includes(a.id)) ??
     accounts.find((a) => a.canSource && !disconnectedIds.includes(a.id)) ??
     accounts[0];
-  const effectiveDestId = disconnectedIds.includes(destId)
-    ? (accounts.find(
+  const destIsUsable =
+    destId &&
+    !disconnectedIds.includes(destId) &&
+    !isStorageFull(accounts.find((a) => a.id === destId) ?? accounts[0]);
+  const effectiveDestId = destIsUsable
+    ? destId
+    : (accounts.find(
         (a) =>
           a.canDestination &&
           a.id !== source.id &&
-          !disconnectedIds.includes(a.id),
-      )?.id ?? "")
-    : destId;
+          !disconnectedIds.includes(a.id) &&
+          !isStorageFull(a),
+      )?.id ?? "");
   const destination = accounts.find((a) => a.id === effectiveDestId);
 
   const currentFolder = path[path.length - 1];
@@ -192,12 +200,17 @@ export default function MigratePage() {
     setSourceId(account.id);
     setSelected([]);
     if (destId === account.id) {
-      setDestId(accounts.find((a) => a.canDestination && a.id !== account.id)?.id ?? "");
+      setDestId(
+        accounts.find(
+          (a) =>
+            a.canDestination && a.id !== account.id && !isStorageFull(a),
+        )?.id ?? "",
+      );
     }
   }
 
   function startMigration() {
-    if (!destination) return;
+    if (!destination || isStorageFull(destination)) return;
     const ids = new Set(selected);
     const folders = [...ids].filter((id) => findItem(id)?.type === "FOLDER").length;
     const files = [...ids].filter((id) => findItem(id)?.type === "FILE").length;
@@ -232,7 +245,7 @@ export default function MigratePage() {
   return (
     <>
       <div className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold tracking-tight">Migrate</h1>
+        <h1 className="text-2xl font-semibold tracking-[-0.02em]">Migrate</h1>
         <p className="text-sm text-muted-foreground">
           Pick a source, choose files and folders, then copy them — server-side —
           into another Drive account.
@@ -257,8 +270,10 @@ export default function MigratePage() {
             </span>
             <span
               className={cn(
-                "text-sm",
-                i === step ? "font-medium" : "text-muted-foreground",
+                "text-xs sm:text-sm",
+                i === step
+                  ? "font-medium"
+                  : "hidden text-muted-foreground min-[480px]:inline",
               )}
             >
               {label}
@@ -330,7 +345,14 @@ export default function MigratePage() {
                         {a.displayName.slice(0, 2).toUpperCase()}
                       </AvatarFallback>
                     </Avatar>
-                    {a.email}
+                    <span className="flex flex-col">
+                      <span>{a.email}</span>
+                      {isStorageFull(a) && (
+                        <span className="text-[11px] opacity-70">
+                          Full — source only
+                        </span>
+                      )}
+                    </span>
                   </button>
                 ))}
             </CardContent>
@@ -490,7 +512,9 @@ export default function MigratePage() {
               {accounts.map((a) => {
                 const isDisconnected = disconnectedIds.includes(a.id);
                 const isSource = a.id === source.id;
-                const disabled = isSource || !a.canDestination || isDisconnected;
+                const full = isStorageFull(a);
+                const disabled =
+                  isSource || !a.canDestination || isDisconnected || full;
                 return (
                   <button
                     key={a.id}
@@ -531,11 +555,13 @@ export default function MigratePage() {
                         ? "Disconnected — reconnect from the Dashboard"
                         : isSource
                           ? "Current source — pick another account"
-                          : !a.canDestination
-                            ? "Not destination-ready (read-only connection)"
-                            : `${formatBytes(
-                                Math.max(0, (a.quotaTotalBytes ?? 0) - a.quotaUsedBytes),
-                              )} free · ${storagePercent(a)}% used`}
+                          : full
+                            ? "Storage full — free space needed before it can receive"
+                            : !a.canDestination
+                              ? "Not destination-ready (read-only connection)"
+                              : `${formatBytes(
+                                  Math.max(0, (a.quotaTotalBytes ?? 0) - a.quotaUsedBytes),
+                                )} free · ${storagePercent(a)}% used`}
                     </span>
                   </button>
                 );

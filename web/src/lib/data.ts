@@ -78,9 +78,9 @@ export const accounts: Account[] = [
     email: "bhargav.work@gmail.com",
     displayName: "Work",
     status: "ACTIVE",
-    canSource: false,
+    canSource: true,
     canDestination: true,
-    roleNote: "Destination ready",
+    roleNote: "Source + destination ready",
     quotaUsedBytes: 2.1 * 1024 ** 3,
     quotaTotalBytes: 15 * 1024 ** 3,
     storageAvailable: true,
@@ -91,9 +91,9 @@ export const accounts: Account[] = [
     displayName: "College",
     status: "ACTIVE",
     canSource: true,
-    canDestination: false,
-    roleNote: "Source only · nearly full",
-    quotaUsedBytes: 14.8 * 1024 ** 3,
+    canDestination: true,
+    roleNote: "Source only · storage full",
+    quotaUsedBytes: 15 * 1024 ** 3,
     quotaTotalBytes: 15 * 1024 ** 3,
     storageAvailable: true,
   },
@@ -268,6 +268,20 @@ export function formatBytes(bytes: number | null): string {
     u += 1;
   }
   return `${v >= 100 || u === 0 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
+}
+
+/** Quota completely used up — can still be a source, cannot receive copies. */
+export function isStorageFull(account: Account): boolean {
+  return (
+    account.storageAvailable &&
+    account.quotaTotalBytes !== null &&
+    account.quotaUsedBytes >= account.quotaTotalBytes
+  );
+}
+
+/** Destination-eligible: capable, and with free space to receive files. */
+export function canReceiveMigrations(account: Account): boolean {
+  return account.canDestination && !isStorageFull(account);
 }
 
 export function storagePercent(account: Account): number {

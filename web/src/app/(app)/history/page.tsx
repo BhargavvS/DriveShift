@@ -110,7 +110,7 @@ export default function HistoryPage() {
     <>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-2xl font-semibold tracking-tight">History</h1>
+          <h1 className="text-2xl font-semibold tracking-[-0.02em]">History</h1>
           <p className="text-sm text-muted-foreground">
             Every migration, its progress, and what happened along the way.
           </p>
@@ -123,6 +123,7 @@ export default function HistoryPage() {
 
       <div className="flex flex-wrap items-center gap-3">
         <ToggleGroup
+          className="max-w-full overflow-x-auto"
           value={[filter]}
           onValueChange={(v) => v[0] && setFilter(v[0] as Filter)}
           aria-label="Filter migrations"
@@ -174,7 +175,7 @@ export default function HistoryPage() {
                   <TableHead>Migration</TableHead>
                   <TableHead className="hidden lg:table-cell">Progress</TableHead>
                   <TableHead className="hidden md:table-cell">Size</TableHead>
-                  <TableHead>Status</TableHead>
+                  <TableHead className="hidden sm:table-cell">Status</TableHead>
                   <TableHead className="text-right">Details</TableHead>
                 </TableRow>
               </TableHeader>
@@ -184,8 +185,11 @@ export default function HistoryPage() {
                     <TableCell>
                       <div className="flex flex-col gap-0.5">
                         <span className="font-medium">{m.title}</span>
-                        <span className="font-mono text-xs text-muted-foreground">
+                        <span className="font-mono text-xs break-all text-muted-foreground">
                           {m.sourceEmail} → {m.destinationEmail} · {m.mode}
+                        </span>
+                        <span className="pt-1 sm:hidden">
+                          <StatusBadge status={m.status} />
                         </span>
                       </div>
                     </TableCell>
@@ -200,7 +204,7 @@ export default function HistoryPage() {
                     <TableCell className="hidden text-muted-foreground md:table-cell">
                       {m.sizeLabel}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="hidden sm:table-cell">
                       <StatusBadge status={m.status} />
                     </TableCell>
                     <TableCell className="text-right">
@@ -273,8 +277,8 @@ export default function HistoryPage() {
                 <div className="flex flex-col gap-2">
                   <span className="text-sm font-medium">Items</span>
                   {SAMPLE_ITEMS.map((item) => (
-                    <div key={item.name} className="flex items-center justify-between text-sm">
-                      <span className="truncate">{item.name}</span>
+                    <div key={item.name} className="flex items-center justify-between gap-3 text-sm">
+                      <span className="min-w-0 flex-1 truncate">{item.name}</span>
                       <Badge
                         variant={item.status === "Verified" ? "secondary" : "outline"}
                         className="font-normal"

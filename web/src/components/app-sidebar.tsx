@@ -38,20 +38,26 @@ export function AppSidebar() {
 
   return (
     <Sidebar variant="inset" collapsible="icon" className="backdrop-blur-xl">
-      <SidebarHeader className="gap-3 px-3 pt-4 pb-2">
-        <Link href="/dashboard" className="flex items-center gap-2.5 px-1">
+      <SidebarHeader className="gap-3 px-3 pt-4 pb-2 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0">
+        <Link
+          href="/dashboard"
+          className="flex items-center gap-2.5 px-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+        >
           <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-foreground text-background">
             <ArrowLeftRightIcon data-icon="inline-start" />
           </span>
           <span className="flex flex-col gap-0.5 group-data-[collapsible=icon]:hidden">
-            <span className="text-sm font-semibold tracking-tight">DriveShift</span>
+            <span className="text-[15px] leading-none font-semibold tracking-[-0.02em]">
+              DriveShift
+            </span>
             <span className="font-mono text-[10px] tracking-wide text-muted-foreground uppercase">
               Drive → Drive
             </span>
           </span>
         </Link>
         <Button
-          className="w-full justify-start group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+          data-new-migration="true"
+          className="w-full justify-start group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:pr-0 group-data-[collapsible=icon]:pl-0"
           render={<Link href="/migrate" />}
         >
           <PlusIcon data-icon="inline-start" />
@@ -74,8 +80,9 @@ export function AppSidebar() {
                       render={<Link href={item.href} />}
                       isActive={active}
                       className={cn(
+                        "text-[13.5px] font-medium tracking-[-0.005em]",
                         active &&
-                          "bg-foreground font-medium text-background hover:bg-foreground hover:text-background",
+                          "bg-foreground text-background hover:bg-foreground hover:text-background",
                       )}
                     >
                       <item.icon data-icon="inline-start" />

@@ -22,12 +22,15 @@ export function RecentMigrations() {
         >
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="truncate text-sm font-medium">{m.title}</span>
-            <span className="truncate font-mono text-xs text-muted-foreground">
+            <span className="font-mono text-xs break-all text-muted-foreground">
               {m.sourceEmail} → {m.destinationEmail}
             </span>
           </div>
           <div className="flex items-center gap-3">
             <Progress value={migrationPercent(m)} className="w-24" />
+            <span className="w-10 font-mono text-xs text-muted-foreground tabular-nums">
+              {migrationPercent(m)}%
+            </span>
             <StatusBadge status={m.status} />
             <ArrowRightIcon className="size-4 text-muted-foreground" />
           </div>

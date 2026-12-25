@@ -1,3 +1,4 @@
+import * as React from "react"
 import { Button as ButtonPrimitive } from "@base-ui/react/button"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "cn"
@@ -43,11 +44,22 @@ function Button({
   className,
   variant = "default",
   size = "default",
+  render,
+  nativeButton,
   ...props
 }: ButtonPrimitive.Props & VariantProps<typeof buttonVariants>) {
+  // Base UI warns when a render-prop element is not a native <button>
+  // (e.g. <Link>) while nativeButton is true. Only keep native semantics
+  // for an explicit <button> render; otherwise opt out explicitly.
+  const renderIsNativeButton =
+    !render ||
+    (React.isValidElement(render) && render.type === "button")
+
   return (
     <ButtonPrimitive
       data-slot="button"
+      nativeButton={renderIsNativeButton ? nativeButton : false}
+      render={render}
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
     />

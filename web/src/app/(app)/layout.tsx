@@ -7,7 +7,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   return (
     <SidebarProvider>
       <AppSidebar />
-      <SidebarInset className="app-glass-bg">
+      <SidebarInset className="app-glass-bg overflow-x-hidden">
         <AppHeader />
         <main className="flex flex-1 flex-col gap-6 p-4 sm:p-6">{children}</main>
       </SidebarInset>

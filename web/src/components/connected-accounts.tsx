@@ -20,6 +20,7 @@ import {
   accounts,
   disconnectAccountId,
   formatBytes,
+  isStorageFull,
   reconnectAccountId,
   storagePercent,
 } from "@/lib/data";
@@ -32,31 +33,35 @@ export function ConnectedAccounts() {
     <div className="flex flex-col divide-y">
       {accounts.map((a) => {
         const disconnected = disconnectedIds.includes(a.id);
+        const full = isStorageFull(a);
         return (
           <div
             key={a.id}
             className="flex flex-col gap-3 rounded-lg px-2 py-4 transition-colors first:pt-2 hover:bg-muted/50"
           >
-            <div className="flex items-center gap-3">
-              <Avatar className="size-9">
-                <AvatarFallback className="bg-foreground text-xs text-background">
-                  {a.displayName.slice(0, 2).toUpperCase()}
-                </AvatarFallback>
-              </Avatar>
-              <div className="flex min-w-0 flex-1 flex-col">
-                <span className="truncate text-sm font-medium">{a.email}</span>
-                <span className="text-xs text-muted-foreground">
-                  {disconnected ? "Disconnected — credentials removed" : a.roleNote}
-                </span>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+              <div className="flex min-w-0 items-center gap-3 sm:flex-1">
+                <Avatar className="size-9 shrink-0">
+                  <AvatarFallback className="bg-foreground text-xs text-background">
+                    {a.displayName.slice(0, 2).toUpperCase()}
+                  </AvatarFallback>
+                </Avatar>
+                <span className="min-w-0 text-sm font-medium break-all">{a.email}</span>
               </div>
-              {disconnected ? (
-                <Badge variant="outline">Disconnected</Badge>
-              ) : (
-                <div className="flex gap-1.5">
-                  {a.canSource && <Badge variant="secondary">Source</Badge>}
-                  {a.canDestination && <Badge variant="outline">Destination</Badge>}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2 pl-12 sm:pl-0">
+                {disconnected ? (
+                  <Badge variant="outline">Disconnected</Badge>
+                ) : (
+                  <div className="flex gap-1.5">
+                    {a.canSource && <Badge variant="secondary">Source</Badge>}
+                    {a.canDestination &&
+                      (full ? (
+                        <Badge variant="outline">Destination blocked · Full</Badge>
+                      ) : (
+                        <Badge variant="outline">Destination</Badge>
+                      ))}
+                  </div>
+                )}
               {disconnected ? (
                 <Button
                   variant="outline"
@@ -95,6 +100,7 @@ export function ConnectedAccounts() {
                   </AlertDialogContent>
                 </AlertDialog>
               )}
+              </div>
             </div>
             <div className={`flex flex-col gap-1.5 pl-12 ${disconnected ? "opacity-40" : ""}`}>
               <Progress value={storagePercent(a)} />
