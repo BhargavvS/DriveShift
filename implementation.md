@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4 — FINALIZED** (incl. review corrections). **FR5 — FINALIZED.** FR6 written — in review. FR7 onward not yet written. |
+| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4 — FINALIZED** (incl. review corrections). **FR5 — FINALIZED. FR6 — FINALIZED.** FR7 written — in review. FR8 onward not yet written. |
 
 ---
 
@@ -28,6 +28,7 @@
 | D-07 | Google OAuth tokens are **never sent to the client** and never logged. Encrypted at rest, AES-256-GCM with AAD bound to the account. Handwritten note B-FR1 ("send access token to client") is **superseded**. | Frontend only ever holds the DriveShift app session cookie. |
 | D-08 | Defaults assumed (object in review): max retries **5, configurable**; browsing *into* folders always allowed (checkbox = selection, preview ≠ selection); shortcuts/Shared Drives/permission-transfer **deferred** in MVP (shortcuts recorded + reported, not silently copied). | Revisitable per-FR. |
 | D-09 | **All API endpoints are version-prefixed `/api/v1/`** — e.g. `/api/v1/auth/login`, `/api/v1/auth/logout`, `/api/v1/me`, and every future resource (`accounts`, `migrations`, …) continues under the same prefix. Breaking contract changes bump to `/api/v2/`; no unversioned API endpoints. (Only infra probes `/health/*` and `/metrics` live outside the prefix.) | Every FR's endpoint references use the `/api/v1/` prefix. |
+| D-10 | **Optimise for development time, storage space, and runtime/API efficiency:** (a) *Time* — spike first, then vertical slices (happy path → hardening → polish), official Go Drive client, no heavy frameworks; (b) *Space* — approach 1 moves **zero file bytes** through our servers and stores none (no object storage/temp files); DB holds only IDs, selective metadata, checkpoints, and small audit JSON — queue messages carry IDs only; targeted/partial indexes instead of broad ones; retention + purge of terminal manifests/audit logs (FR17); reconciliation prevents duplicate destination copies wasting destination quota; (c) *Efficiency* — manifest is written once and never re-discovered, verification is selective (`files.get`/`appProperties`, no full destination scans, no download-to-hash), bounded per-account concurrency with rate-limit backoff (quantified in FR10/FR14), previews stream with no whole-file buffering, frontend polls only active views. No Redis/SSE in MVP. | Every FR must state its storage/API-cost impact; features that add bytes, duplicate Google calls, or unbounded polling are rejected by design review. |
 
 ---
 
@@ -40,8 +41,8 @@
 | FR3 | Storage analysis | B-FR3 | A FR-10 (part), §6.4 | ✅ **Finalized** |
 | FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ✅ **Finalized** |
 | FR5 | Selection semantics | B-FR6 cases | A FR-07 | ✅ **Finalized** |
-| FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ✅ Written — in review |
-| FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ⏳ Pending |
+| FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ✅ **Finalized** |
+| FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ✅ Written — in review |
 | FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ⏳ Pending |
 | FR9 | Migration creation + preflight | — | A FR-10 | ⏳ Pending |
 | FR10 | Background processing (outbox, RabbitMQ, worker) | B-FR10 | A FR-18, FR-19 | ⏳ Pending |
@@ -1225,3 +1226,180 @@ destination access per root and reports precisely which roots lack it.
 ---
 
 *FR5 finalized.*
+
+---
+---
+
+# FR6 — Discovery / manifest (durable BFS scanner)
+
+**Traces to:** B-FR4 (manifest of selected things; worker never re-discovers),
+B-FR5 ("use BFS to determine all files… stored in an array"), A FR-11.
+**Depends on:** FR2 (source credential), FR5 (normalised roots).
+**Needed by:** FR8 (placement), FR11/FR12 (folder/file phases work *only* from
+the manifest), FR9 (size totals), FR16 (progress counts).
+
+## 1. Requirement
+
+Before anything is copied, the system must **discover the complete logical item
+set** for the selection — every selected file/folder and every descendant of
+selected folders — and persist it as a **durable manifest** in PostgreSQL.
+Later phases read only the manifest; they never call Drive to re-discover what
+to migrate (B-FR4's core rationale). Discovery must survive worker crashes
+mid-scan and must never hold a huge Drive tree in memory.
+
+## 2. Corrections to B-FR5 "store it in an array" (decided)
+
+| B-FR5 says | We implement | Why |
+|---|---|---|
+| "We can use BFS… and store it in an array" | **BFS order, durable storage:** traversal is breadth-first (parents before children, folder tasks queued level by level), but each discovered page is committed to PostgreSQL (`migration_items` + scan tasks) with its pagination checkpoint in the *same transaction*. Nothing lives only in worker memory. | An in-memory array loses everything on crash, cannot resume a 100k-file scan, cannot report progress (FR16), and cannot be audited/retried per item. BFS *ordering* is kept; array *storage* is replaced. |
+| (FR4) manifest example rows `F001…F006` with parent links | ✅ Kept: every manifest row carries source ID, name, type, and **both** `source_parent_id` (Drive parent) and `parent_item_id` (manifest parent row) — distinct fields, never conflated (FR8 needs both). | Placement and reporting need the Drive parent; tree operations need the manifest parent. |
+
+## User scenarios
+
+- **Scenario 1 — Folder selection becomes a manifest:** *Given* the user
+  selects folder `College`, *when* the job runs, *then* the manifest contains
+  `College` (`SELECTED`), its subfolder `Projects` (`DISCOVERED`), and every
+  file under both — before any folder is created at the destination.
+- **Scenario 2 — Crash mid-scan:** *Given* a scan of 10,000 files crashes the
+  worker halfway, *when* a worker restarts, *then* the scan resumes from the
+  last committed page checkpoint per folder — already-persisted rows are not
+  duplicated and no folder is rescanned from page 1 (unless its token died, E3).
+- **Scenario 3 — Loose file:** *Given* only `A/B/file.pdf` is selected, *when*
+  discovery runs, *then* the manifest holds the file (`SELECTED`) plus — in
+  PRESERVE mode — `A` and `B` as `STRUCTURAL` ancestors; FLATTEN records no
+  structural rows (placement is FR8).
+
+## 3. How it is implemented
+
+### 3.1 Components
+
+- **Scanner** (worker, FR10) — claims scan tasks, pages through Drive, persists
+  manifest pages. Runs entirely server-side; browser lifetime is irrelevant.
+- **Google Drive adapter** — `ListChildren` (source account; page size 100 for
+  scanning) and `GetFileMetadata` (ancestor walk), selective fields incl.
+  `md5Checksum`/`size` for FR9/FR13.
+- **PostgreSQL** — manifest items (`UNIQUE(migration_id, source_entry_id)`),
+  one scan task per folder to enumerate (`UNIQUE(migration_id, source_folder_id)`)
+  with `page_token`, status, attempts, lease fields; migration `scan_status`
+  + aggregate counters. Exact columns in `databaseDesign.md`.
+
+### 3.2 Initialisation (roots → tasks + selected rows)
+
+In one transaction when the worker first claims the migration (FR10):
+
+1. For each normalised **selected folder** (FR5 §3.2): manifest row
+   (`SELECTED`, depth 0) + a scan task for that folder.
+2. For each **selected file**: manifest row (`SELECTED`) with its real
+   `source_parent_id`. In **PRESERVE mode only**, also walk its parent chain
+   *upward* (`files.get` on `parents[0]`, repeatedly to root — collecting
+   folders root-first, then inserting them as `STRUCTURAL` rows with correct
+   `parent_item_id` chain and depths, the file last). Depth cap 100 and cycle
+   detection (visited source IDs) guard pathological graphs; a broken chain
+   (deleted/inaccessible ancestor) fails that file's path resolution (E6) —
+   FLATTEN needs no chain and is unaffected.
+3. Destination placement is **not** decided here (FR8); discovery is identical
+   for both modes except structural rows (PRESERVE only). Same logical file set.
+
+### 3.3 Breadth-first scan loop
+
+Tasks are claimed parent-before-child (order by depth, then creation) — folder
+tasks discovered from a page are enqueued for later levels. Per task:
+
+```
+claim task (lease, commit)                      # FR10 claim protocol
+loop while task.page_token != DONE:
+    page = Drive.files.list(parent=task.folder,
+                            pageToken=task.page_token, pageSize=100)
+    BEGIN TX:
+        for each item in page: upsert manifest row (dedupe by source ID;
+            never downgrade SELECTED→DISCOVERED; set parent_item_id to the
+            task folder's manifest row when present)
+        for each *folder* item: insert scan task if absent (depth+1)
+        for each *shortcut* item: upsert row with copy_status=SKIPPED
+            (never traversed — E5); count it in the task's skipped tally
+        task.page_token = page.nextPageToken   # checkpoint, same TX
+        task.pages_processed++, items_discovered += newly inserted rows
+        update migration counters (items/files/folders)  # same TX
+    COMMIT                                      # rows + checkpoint together
+    if no nextPageToken: mark task COMPLETED (same TX as last page)
+release lease
+```
+
+Shortcuts get a manifest row (`entry_type` from mime derivation, FR4) marked
+`SKIPPED` so they are visible in item reports (FR16) — the folder/file
+processors ignore `SKIPPED` rows entirely. Empty folders complete with zero
+children (their row is the deliverable, FR5).
+
+### 3.4 Completion & phase handoff
+
+Scan is complete **only when**: every task is `COMPLETED` (no
+PENDING/RUNNING/RETRY_WAIT remains), all selected files are initialised, and
+PRESERVE structural chains resolved. A coordinator transaction then locks the
+migration row, sets `scan_status=COMPLETED`, and transitions phase:
+`PRESERVE → FOLDER_CREATE` (FR11), `FLATTEN → FILE_COPY` (FR12, folder phase
+skipped). If any task exhausts retries (FR14 classification): task `FAILED`,
+`scan_status=INCOMPLETE`, migration → `ACTION_REQUIRED` — **the job never
+proceeds on a partial inventory**; other branches keep scanning to maximise the
+known manifest, and a manual scan-retry (FR14) resumes failed tasks from their
+last committed page token.
+
+### 3.5 Consistency notes
+
+- **No Drive snapshot exists:** files added/removed/renamed mid-scan are seen
+  or missed per page timing; a stale row that 404s later fails cleanly in
+  FR11/FR12 (permanent, reported), never silently "succeeds". The manifest is
+  the job's frozen scope *as discovered* — that is the contract.
+- **Counters are derived honestly:** totals count *inserted* rows only
+  (upserts of already-known IDs — overlaps, page replays — don't inflate).
+  `Σ source_size_bytes` over the manifest feeds FR9's advisory estimate (FR3
+  caveat: native files contribute 0/absent, so it is a lower bound).
+- **Parent pointers:** `source_parent_id` = Drive's first listed parent
+  (files can have several — E4); `parent_item_id` links the manifest row of
+  that parent when it is in the manifest (BFS guarantees parents processed
+  before children for folder descendants).
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Worker crashes between Google page fetch and DB commit | No checkpoint advance without rows (same-TX rule) → lease expires, task re-claimed, page refetched and upserted idempotently. Zero loss, zero duplicates. |
+| E2 | Crash after commit, before next claim | Resume from stored `page_token`; completed folders are skipped. |
+| E3 | Google invalidates a page token mid-task (folder churned) | Restart *that task* from page 1 (`page_token=null`, counts as a classified retry, FR14); upserts dedupe already-persisted rows. Other tasks unaffected. |
+| E4 | Item with multiple parents / folder reachable two ways | One manifest row (unique key); first BFS-encountered parent becomes `parent_item_id`, first Drive parent is `source_parent_id`. The alternate path is not separately migrated (FR5 E5). |
+| E5 | Shortcut to a folder or file | Recorded `SKIPPED`, **never traversed** (also prevents shortcut cycles); visible in reports (D-08). |
+| E6 | Selected file's ancestor chain broken (deleted/inaccessible/non-folder parent) in PRESERVE | That file's structural resolution fails → task/file error recorded, scan `INCOMPLETE` for the job (no partial-inventory migration); FLATTEN unaffected (no chain needed). |
+| E7 | Child folder inaccessible (403) or deleted mid-scan | Task classified per FR14 (permission → permanent; 404 → permanent): task `FAILED`, siblings continue, scan ends `INCOMPLETE` → `ACTION_REQUIRED` with resumable retry (FR14). |
+| E8 | Overlapping roots (selected folder is ancestor of another selected folder/file) | Task/row uniqueness collapses them; file keeps `SELECTED` where explicitly chosen (FR5 §3.2 rule 3). |
+| E9 | Huge folder / deep nesting | 100/page, per-page commit (bounded memory); depth cap 100 → task failure `INCOMPLETE` rather than runaway recursion. |
+| E10 | Duplicate IDs within one page, or page replayed after E3 restart | Upsert by `(migration_id, source_entry_id)`; counters count insertions only. |
+| E11 | Drive returns `trashed` items despite query | Query always excludes trashed; any trashed row seen defensively is skipped from manifest scope (never migrated) — belt and braces with FR4's `trashed` rejection. |
+| E12 | Renames/moves during scan | Manifest freezes name/parent as first observed; later phases verify against destination expectations (FR11/FR13), and 404s classify permanently — no silent re-reading of Drive to "fix" the manifest mid-job. |
+
+## 5. Acceptance criteria
+
+- [ ] Folder/mixed/file selections produce exactly the FR5 scope in the manifest
+      (one row per source ID), with `SELECTED`/`DISCOVERED`/`STRUCTURAL`
+      classification correct per mode (structural rows PRESERVE-only).
+- [ ] Killing the worker mid-scan (between pages and mid-page) resumes from the
+      last committed checkpoint with zero duplicates and zero lost pages.
+- [ ] Folder/file phases consume only the manifest — a test scan with Drive
+      access revoked *after* discovery still creates/copies from stored rows
+      (copy itself needs destination access per D-01, discovery does not recur).
+- [ ] A permanently failing folder leaves `scan_status=INCOMPLETE` and blocks
+      phase transition, while sibling branches still finish scanning.
+- [ ] Shortcuts appear as `SKIPPED` rows and are never traversed; trashed items
+      never enter the manifest.
+- [ ] Counters/totals match actual inserted rows (overlaps and page replays do
+      not inflate), and scan completion is transitioned atomically under the
+      migration row lock (no racing phase starts).
+
+## 6. Deferred to later documents
+
+- Manifest/scan-task tables, lease columns, indexes → `databaseDesign.md`.
+- Claim/lease/heartbeat mechanics, task scheduling, manual scan-retry API →
+  FR10/FR14 + `apiDesign.md` (behavioural hooks defined here only).
+- Folder creation from structural rows, placement maths → FR8/FR11.
+
+---
+
+*FR6 finalized.*
