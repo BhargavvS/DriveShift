@@ -11,7 +11,7 @@
 | Sources | `DriveShift_Complete_Technical_Documentation.pdf` (typed spec v1.0, "A") + `2026-12-20 00-07-55.pdf` (handwritten notes, "B") |
 | Stack (locked) | Go API + Go worker · Next.js · PostgreSQL (source of truth) · RabbitMQ |
 | Deploy (locked) | Local `docker compose` first; public deploy later |
-| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4 — FINALIZED** (incl. review corrections). FR5 written — in review. FR6 onward not yet written. |
+| Status | **FR1 Authentication — FINALIZED. FR2 — FINALIZED** (incl. review corrections). **FR3 — FINALIZED. FR4 — FINALIZED** (incl. review corrections). **FR5 — FINALIZED.** FR6 written — in review. FR7 onward not yet written. |
 
 ---
 
@@ -39,8 +39,8 @@
 | FR2 | Connect multiple Google accounts | B-FR2 | A FR-02, FR-03 | ✅ **Finalized** |
 | FR3 | Storage analysis | B-FR3 | A FR-10 (part), §6.4 | ✅ **Finalized** |
 | FR4 | Drive browser (+ search, preview) | Frontend notes | A FR-04, FR-05, FR-06 | ✅ **Finalized** |
-| FR5 | Selection semantics | B-FR6 cases | A FR-07 | ✅ Written — in review |
-| FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ⏳ Pending |
+| FR5 | Selection semantics | B-FR6 cases | A FR-07 | ✅ **Finalized** |
+| FR6 | Discovery / manifest (BFS, durable) | B-FR4, B-FR5 | A FR-11 | ✅ Written — in review |
 | FR7 | Destination selection (MVP: account + root) | B-FR8 | A FR-08 (deferred part) | ⏳ Pending |
 | FR8 | Automatic placement (PRESERVE/FLATTEN resolution) | B-FR9, B Option a/b | A FR-09 | ⏳ Pending |
 | FR9 | Migration creation + preflight | — | A FR-10 | ⏳ Pending |
@@ -1063,3 +1063,165 @@ Response/streaming safety for every preview (all rules mandatory):
 ---
 
 *FR4 finalized.*
+
+---
+---
+
+# FR5 — Selection semantics
+
+**Traces to:** B-FR6 (migrate only files / only folders / combination),
+B-frontend ("user selects a file → complete file; selects a folder → complete
+folder"), A FR-07.
+**Depends on:** FR4 (browser state). **Needed by:** FR6 (scanner expands the
+selection), FR9 (migration creation payload + backend re-validation).
+
+## 1. Requirement
+
+The user explicitly selects individual files, folders, or a mix in the source
+account. Selection must be **exact**: selecting a file migrates that file only
+(never its siblings or parent folder's contents); selecting a folder migrates
+the folder and *all* its eligible descendants; overlapping selections never
+double-migrate. The frontend sends only the selected root IDs and their
+declared types — the backend re-fetches and re-derives everything (A FR-07).
+
+## User scenarios
+
+- **Scenario 1 — One file only:** *Given* `A/B/file.pdf` visible while browsing
+  `A/B`, *when* the user checks only that file, *then* exactly that file is
+  selected — siblings in `B` and the rest of `A` are not.
+- **Scenario 2 — Whole folder:** *When* the user checks folder `A`, *then* `A`
+  and everything under it (nested folders/files) is in scope, shown as locked
+  selected descendants while browsing inside `A`.
+- **Scenario 3 — Mixed:** *When* the user checks a loose file *and* a folder,
+  *then* the file plus all descendants of the folder are in scope — de-duplicated
+  if they overlap.
+- **Scenario 4 — Change of mind inside a folder:** *Given* folder `A` is
+  selected, *when* the user browses into `A` and wants one file excluded,
+  *then* they must uncheck `A` first and then check the wanted items
+  individually — there is no per-child exclusion inside a folder selection.
+
+## 2. Corrections / refinements to B notes (decided)
+
+| B says | We implement | Why |
+|---|---|---|
+| "User selects a folder → select complete folder" | ✅ Kept literally: folder selection = the folder root only in the payload; **descendants are discovered by the FR6 scanner**, not enumerated by the frontend. | The browser only ever loaded paginated views (FR4) — it cannot know the full subtree. Enumeration is a server-side, resumable job. |
+| (implied) selection = whatever is checked on screen | Selection state is a structured store (§3.1) with **ancestor-subsumes-descendant** collapsing, identical rules in browse and search, and cleared on source-account switch. | Screen-state.selection would break under pagination/search/account switches and double-count overlaps. |
+
+## 3. How it is implemented
+
+### 3.1 Frontend selection store
+
+Keyed by `(sourceAccountId, driveItemId)` → `{id, declaredType, displayName}`.
+`displayName` is a UI hint only (uploads counts/labels) — never sent as truth.
+Rules:
+
+1. **Check file** → add that file entry. **Uncheck** → remove it.
+2. **Check folder** → add the folder entry and **remove any existing entries
+   beneath it** (individually checked descendants are subsumed; no resurrection
+   on later uncheck of the folder — Scenario 4).
+3. **While an ancestor folder is selected**, descendants render checked+locked:
+   their checkboxes are disabled, preview/navigation still work (FR4). There is
+   **no per-child deselect** inside a selected folder.
+4. **Selecting an descendant of an already-selected folder is impossible in the
+   UI** (locked, rule 3) — but the backend still de-duplicates defensively (§3.2).
+5. **Shortcuts** render badged and are **not selectable** (FR4 §3.4, D-08);
+   the store never contains a shortcut entry from the UI.
+6. **Switching the source account clears the store** (FR4 concurrency rules);
+   search and browse share the one store, so an item checked in search shows
+   checked in its folder and vice versa.
+7. The selection bar shows **explicit root count**, labelled honestly, e.g.
+   "2 folders + 1 file selected — folders include all their contents". Total
+   discovered file counts are **unknown until FR6 scan completes** and are never
+   guessed in the UI. State is in-memory for the wizard session (page refresh
+   resets it; the user re-checks — acceptable MVP, no stale-ID ghosts).
+
+### 3.2 Payload & backend normalisation (contract seam to FR6/FR9)
+
+Migration creation (FR9) receives only:
+
+```json
+{ "selectedItems": [ {"id": "drive-file-id", "type": "FILE"},
+                     {"id": "drive-folder-id", "type": "FOLDER"} ] }
+```
+
+The backend **never trusts** client-supplied name, MIME type, size, or parents.
+Before scanning (FR9 preflight, FR6 scanner):
+
+1. **Re-fetch every selected ID** as the source account (FR4 metadata call):
+   must exist, `trashed = false`, and be accessible. Actual server-derived type
+   (`FILE`/`FOLDER`) is authoritative; a declared/actual mismatch is a
+   validation failure for that request (stale or tampered UI), not a silent
+   reinterpretation.
+2. **De-duplicate by source Drive ID** (repeated entries collapse to one).
+3. **Ancestor subsumption:** any selected item that is a descendant of another
+   selected folder is dropped as a separate root — the scanner's visited-set
+   (FR6, `UNIQUE(migration_id, source_entry_id)`) guarantees one manifest row
+   per source item regardless.
+4. **Caps & emptiness:** empty `selectedItems` → validation error; explicit-root
+   count capped (configurable, default **1,000**) to bound payload/preflight work.
+5. **Source parent is retained:** a selected file keeps its real
+   `source_parent_id` for audit/path reconstruction (FR8) — it is *not* nulled
+   just because the parent folder wasn't selected (corrects B Option-b
+   manifest shorthand; placement still follows the chosen mode).
+
+Manifest `selection_type` outcomes (columns in `databaseDesign.md`): explicit
+roots → `SELECTED`; folder descendants found by FR6 → `DISCOVERED`; ancestor
+folders created only for an individual file's PRESERVE path (FR8) →
+`STRUCTURAL` (never selectable, never user-chosen).
+
+### 3.3 Resulting scope by selection kind
+
+| Selection | Files in scope | Folders in scope |
+|---|---|---|
+| One file in `A/B/` | That file only | None selected; `A`,`B` may become `STRUCTURAL` in PRESERVE (FR8) |
+| One folder `A` | All eligible descendants recursively | `A` `SELECTED`; nested folders `DISCOVERED` (empty folder → empty destination folder in PRESERVE; summary-only in FLATTEN) |
+| Files + folders (mixed) | Explicit files + all folder descendants, de-duplicated | As above per root |
+| Folder + its descendant also sent (overlap) | Descendant subsumed by the folder root; migrated once | Migrated once |
+
+Eligibility: trashed items excluded everywhere (FR4/FR6); shortcuts are not
+selected and not traversed — if a shortcut ID nevertheless arrives in a payload,
+FR9 records it as **skipped/unsupported with a visible report entry**, never
+silently copied as its target (D-08).
+
+Sharing note (D-01): a selected **folder** needs one share (with the destination
+account) to cover its subtree; individually selected files scattered across
+folders each need source access for the destination — FR9 preflight verifies
+destination access per root and reports precisely which roots lack it.
+
+## 4. Edge cases
+
+| # | Case | Handling |
+|---|---|---|
+| E1 | Same ID sent twice / file + ancestor folder both sent | De-duplicated (§3.2 rules 2–3); migrated exactly once. |
+| E2 | User checks folder, browses inside, unchecks folder | Branch clears entirely (subsumed individual checks are not resurrected — Scenario 4); user can re-check items individually afterwards. |
+| E3 | Item selected, then deleted/trashed/moved before migration creation | Backend re-fetch (§3.2 rule 1) fails validation for that request — no scan starts on a phantom root. Changes *during* scan are FR6's domain. |
+| E4 | Permission on a selected root revoked between browse and submit | Re-fetch/access check fails → validation result naming the root; nothing is queued. (Revocation *after* creation surfaces via FR9 preflight/FR14.) |
+| E5 | File with **multiple parents** selected individually | Still one selection entry; FR8 records one `source_parent_id` (primary parent as returned by Drive) for path reconstruction — the other locations are not migrated. |
+| E6 | Same-named files/folders in different paths | All selectable independently — identity is Drive ID everywhere (§3.1 key). |
+| E7 | Empty folder selected | Valid root: PRESERVE creates the empty folder; FLATTEN records it in the summary with no file output (FR8). |
+| E8 | Shortcut ID forced into the payload (tampered/stale client) | Not traversed, not copied as target; reported skipped/unsupported (FR9 report), other roots unaffected. |
+| E9 | Selection from search, then navigating to its folder | Same store by ID — the item shows checked in its folder; folder-locking (rule 3) applies identically. |
+| E10 | >1,000 explicit roots, or empty selection submitted | Rejected at validation with a clear message (§3.2 rule 4); UI counters prevent the common case, backend is the authority. |
+| E11 | Contents change between selection and scan (files added/removed inside a selected folder) | The FR6 scan snapshot is authoritative — the UI never promised a fixed descendant list/count (§3.1 rule 7). |
+| E12 | Declared type ≠ actual type (stale UI after Drive-side change, or tampering) | Server-derived type wins for validation; mismatch → request validation failure naming the item (§3.2 rule 1). Names/sizes from the client are ignored entirely. |
+
+## 5. Acceptance criteria
+
+- [ ] File-only selection migrates exactly that file (no siblings, no parent folder contents) in both modes (FR8 verifies placement).
+- [ ] Folder selection migrates the folder + all descendants recursively; mixed selections behave as the union, de-duplicated.
+- [ ] Overlapping/duplicate payloads (file + ancestor, repeated IDs) produce one manifest entry and one copy per source item.
+- [ ] Inside a selected folder, descendants are locked-checked with no per-child exclusion; unchecking the folder clears the branch (no resurrection).
+- [ ] Switching source account, or selecting via search vs browse, keeps store behaviour consistent (cleared on switch; shared across views).
+- [ ] Backend re-validation rejects trashed/gone/inaccessible/type-mismatched roots before any scan; shortcuts are reported skipped, never silently migrated.
+
+## 6. Deferred to later documents
+
+- Exact create-migration payload/error shapes → `apiDesign.md` (FR9).
+- Scanner expansion/checkpoints/visited-set mechanics → FR6.
+- `selection_type` storage and manifest columns → `databaseDesign.md`.
+- Persisting selection across page refreshes, per-child exclusion inside a
+  folder selection → future enhancements (explicitly out of MVP semantics).
+
+---
+
+*FR5 finalized.*
