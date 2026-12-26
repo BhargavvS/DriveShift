@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: driveshift
+      POSTGRES_PASSWORD: driveshift
+      POSTGRES_DB: driveshift
+    ports:
+      - "5432:5432"
+    volumes:
+      - driveshift-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U driveshift -d driveshift"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: driveshift
+      RABBITMQ_DEFAULT_PASS: driveshift
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - driveshift-rabbit:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  driveshift-pgdata:
+  driveshift-rabbit:
