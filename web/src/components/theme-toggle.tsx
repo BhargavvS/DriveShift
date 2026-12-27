@@ -27,9 +27,15 @@ export function ThemeToggle() {
   const isDark = useSyncExternalStore(subscribe, getIsDark, () => false);
 
   function toggle() {
-    const next = !document.documentElement.classList.contains("dark");
-    document.documentElement.classList.toggle("dark", next);
+    const root = document.documentElement;
+    // Enable the scoped colour cross-fade, force a style flush so the
+    // transition is registered, then flip the theme mid-fade.
+    root.classList.add("theme-switching");
+    void root.offsetWidth;
+    const next = !root.classList.contains("dark");
+    root.classList.toggle("dark", next);
     localStorage.setItem(STORAGE_KEY, next ? "dark" : "light");
+    window.setTimeout(() => root.classList.remove("theme-switching"), 900);
   }
 
   return (

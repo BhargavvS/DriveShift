@@ -143,11 +143,14 @@
   margin-inline: auto;
 }
 
-/* Graceful light/dark switching: colours cross-fade instead of snapping. */
-*, *::before, *::after {
-  transition-property: background-color, border-color, color, fill, stroke;
-  transition-duration: 250ms;
-  transition-timing-function: ease;
+/* Graceful light/dark switching: colours cross-fade only while the toggle
+   adds .theme-switching (removed right after) — no always-on transitions
+   to cause flashes on route changes or hover states. */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: background-color 800ms ease, border-color 800ms ease,
+    color 800ms ease, fill 800ms ease, stroke 800ms ease !important;
 }
 
 /* Page-enter fade/slide on route change. */
