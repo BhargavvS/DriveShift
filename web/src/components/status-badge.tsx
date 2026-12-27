@@ -22,10 +22,30 @@ const VARIANTS: Record<MigrationStatus, "default" | "secondary" | "outline" | "d
   PAUSED: "outline",
   ACTION_REQUIRED: "destructive",
   AWAITING_APPROVAL: "secondary",
-  COMPLETED: "default",
+  COMPLETED: "secondary",
   PARTIALLY_COMPLETED: "outline",
   FAILED: "destructive",
   CANCELLED: "outline",
+};
+
+/** Extra colour classes per status (monochrome base + semantic accents). */
+const ACCENTS: Partial<Record<MigrationStatus, string>> = {
+  IN_PROGRESS: "border-transparent bg-yellow-400 text-black hover:bg-yellow-400/90",
+  COMPLETED: "border-transparent bg-green-600 text-white hover:bg-green-600/90",
+  PARTIALLY_COMPLETED:
+    "border-transparent bg-orange-500 text-white hover:bg-orange-500/90",
+  FAILED: "border-transparent bg-red-600! text-white hover:bg-red-600/90",
+  ACTION_REQUIRED: "border-transparent bg-red-600! text-white hover:bg-red-600/90",
+  CANCELLED: "border-transparent bg-red-600! text-white hover:bg-red-600/90",
+};
+
+const DOT: Partial<Record<MigrationStatus, string>> = {
+  IN_PROGRESS: "bg-white",
+  COMPLETED: "bg-white",
+  PARTIALLY_COMPLETED: "bg-white",
+  FAILED: "bg-white",
+  ACTION_REQUIRED: "bg-white",
+  CANCELLED: "bg-white",
 };
 
 export function StatusBadge({
@@ -36,16 +56,25 @@ export function StatusBadge({
   className?: string;
 }) {
   return (
-    <Badge variant={VARIANTS[status]} className={cn("font-normal", className)}>
-      <span
-        className={cn(
-          "size-1.5 rounded-full",
-          status === "COMPLETED" || status === "IN_PROGRESS"
-            ? "bg-background"
-            : "bg-current",
-        )}
-      />
+    <Badge variant={VARIANTS[status]} className={cn(ACCENTS[status], "font-normal", className)}>
+      <span className={cn("size-1.5 rounded-full bg-current", DOT[status])} />
       {LABELS[status]}
+    </Badge>
+  );
+}
+
+/** Green “Verified” pill used for per-item verification states. */
+export function VerifiedBadge({ className }: { className?: string }) {
+  return (
+    <Badge
+      variant="secondary"
+      className={cn(
+        "border-transparent bg-green-600 font-normal text-white hover:bg-green-600/90",
+        className,
+      )}
+    >
+      <span className="size-1.5 rounded-full bg-white" />
+      Verified
     </Badge>
   );
 }

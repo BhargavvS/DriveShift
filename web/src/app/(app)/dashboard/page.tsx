@@ -82,7 +82,7 @@ export default function DashboardPage() {
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {STATS.map((s) => (
-          <Card key={s.label} className="glass">
+          <Card key={s.label} className="glass lift-card">
             <CardHeader className="pb-2">
               <div className="flex items-center justify-between">
                 <CardDescription>{s.label}</CardDescription>
@@ -97,7 +97,7 @@ export default function DashboardPage() {
         ))}
       </div>
 
-      <Card className="glass">
+      <Card className="glass lift-card">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -105,7 +105,7 @@ export default function DashboardPage() {
                 <ArrowLeftRightIcon data-icon="inline-start" />
                 {active.title}
               </CardTitle>
-              <CardDescription className="font-mono text-xs break-all">
+              <CardDescription className="font-mono text-xs">
                 {active.sourceEmail} → {active.destinationEmail} · {active.mode} ·{" "}
                 {active.phase}
               </CardDescription>
@@ -140,7 +140,7 @@ export default function DashboardPage() {
       </Card>
 
       <div className="grid items-start gap-4 xl:grid-cols-5">
-        <Card id="accounts" className="glass xl:col-span-3">
+        <Card id="accounts" className="glass lift-card xl:col-span-3">
           <CardHeader>
             <CardTitle>Connected accounts</CardTitle>
             <CardDescription>
@@ -152,7 +152,7 @@ export default function DashboardPage() {
           </CardContent>
         </Card>
 
-        <Card className="glass xl:col-span-2">
+        <Card className="glass lift-card xl:col-span-2">
           <CardHeader>
             <div className="flex items-center justify-between">
               <CardTitle>Recent migrations</CardTitle>

@@ -46,14 +46,14 @@ func (s *Store) UpsertUser(ctx context.Context, sub, email, name string) (*User,
 }
 
 type State struct {
-	Purpose    string
-	UserID     *string
-	SessionID  *string
-	Role       string
-	Verifier   string
-	Nonce      string
-	ReturnTo   string
-	Scopes     []string
+	Purpose      string
+	UserID       *string
+	SessionID    *string
+	Role         string
+	Verifier     string
+	Nonce        string
+	ReturnTo     string
+	Scopes       []string
 	ForceConsent bool
 }
 
@@ -65,6 +65,13 @@ func hashOf(raw string) string {
 // CreateState stores a one-time OAuth state (hash only) with PKCE material.
 // For SIGNIN, userID/sessionID are nil (no prior authenticated user — FR1).
 func (s *Store) CreateState(ctx context.Context, purpose string, userID, sessionID *string, role, verifier, nonce, returnTo string, scopes []string, forceConsent bool) (string, error) {
+	if scopes == nil {
+		scopes = []string{} // requested_scopes is NOT NULL; SIGNIN passes nil
+	}
+	var roleArg *string // role CHECK allows source/destination/NULL only; SIGNIN passes ""
+	if role != "" {
+		roleArg = &role
+	}
 	raw, err := googledrive.RandomToken(32)
 	if err != nil {
 		return "", err
@@ -75,7 +82,7 @@ func (s *Store) CreateState(ctx context.Context, purpose string, userID, session
 		INSERT INTO oauth_states(state_hash, purpose, user_id, session_id, role,
 			code_verifier, nonce, return_to, requested_scopes, force_consent, expires_at)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, now() + interval '10 minutes')`,
-		hashOf(raw), purpose, userID, sessionID, role, verifier, nonce, returnTo, scopes, forceConsent)
+		hashOf(raw), purpose, userID, sessionID, roleArg, verifier, nonce, returnTo, scopes, forceConsent)
 	if err != nil {
 		return "", err
 	}

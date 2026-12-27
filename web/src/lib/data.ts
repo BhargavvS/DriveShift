@@ -14,6 +14,10 @@ export interface Account {
   quotaUsedBytes: number;
   quotaTotalBytes: number | null;
   storageAvailable: boolean;
+  subject: string;
+  grantedScopes: string[];
+  connectedSince: string;
+  lastValidatedAt: string;
 }
 
 export type MigrationStatus =
@@ -72,6 +76,10 @@ export const accounts: Account[] = [
     quotaUsedBytes: 9.2 * 1024 ** 3,
     quotaTotalBytes: 15 * 1024 ** 3,
     storageAvailable: true,
+    subject: "110298475610293847501",
+    grantedScopes: ["openid", "profile", "email", "drive.readonly", "drive.file"],
+    connectedSince: "Dec 18, 2026",
+    lastValidatedAt: "Dec 25, 2026 · 09:12",
   },
   {
     id: "acc-work",
@@ -84,6 +92,10 @@ export const accounts: Account[] = [
     quotaUsedBytes: 2.1 * 1024 ** 3,
     quotaTotalBytes: 15 * 1024 ** 3,
     storageAvailable: true,
+    subject: "110298475610293847502",
+    grantedScopes: ["openid", "profile", "email", "drive.readonly", "drive.file"],
+    connectedSince: "Dec 21, 2026",
+    lastValidatedAt: "Dec 25, 2026 · 09:12",
   },
   {
     id: "acc-college",
@@ -96,6 +108,10 @@ export const accounts: Account[] = [
     quotaUsedBytes: 15 * 1024 ** 3,
     quotaTotalBytes: 15 * 1024 ** 3,
     storageAvailable: true,
+    subject: "110298475610293847503",
+    grantedScopes: ["openid", "profile", "email", "drive.readonly"],
+    connectedSince: "Dec 19, 2026",
+    lastValidatedAt: "Dec 25, 2026 · 08:47",
   },
 ];
 
@@ -282,6 +298,13 @@ export function isStorageFull(account: Account): boolean {
 /** Destination-eligible: capable, and with free space to receive files. */
 export function canReceiveMigrations(account: Account): boolean {
   return account.canDestination && !isStorageFull(account);
+}
+
+/** Storage bar colour thresholds: <80 normal, 80–&lt;90 yellow, ≥90 red. */
+export function storageBarClass(percent: number): string {
+  if (percent >= 90) return "[&_[data-slot=progress-indicator]]:bg-red-500";
+  if (percent >= 80) return "[&_[data-slot=progress-indicator]]:bg-yellow-500";
+  return "";
 }
 
 export function storagePercent(account: Account): number {

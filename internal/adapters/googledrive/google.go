@@ -11,8 +11,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"driveshift/internal/metrics"
+	"driveshift/internal/redact"
 )
 
 // Client is a minimal Google OAuth + Drive "about" client (stdlib HTTP only).
@@ -20,6 +24,36 @@ type Client struct {
 	ID     string
 	Secret string
 	HTTP   *http.Client
+	// Metrics, when set, receives bounded-cardinality Drive API counters
+	// and duration histograms (FR17 §3.3). Nil-safe.
+	Metrics *metrics.Registry
+}
+
+// record emits one Drive-API observation (operation/status/reason labels
+// only — never IDs, names, or emails).
+func (c *Client) record(op string, status int, body string, dur time.Duration) {
+	if c.Metrics == nil {
+		return
+	}
+	statusLabel := "network"
+	reason := "none"
+	if status != 0 {
+		statusLabel = strconv.Itoa(status)
+	}
+	switch {
+	case strings.Contains(body, "quotaExceeded"):
+		reason = "quota_exceeded"
+	case strings.Contains(body, "rateLimitExceeded"):
+		reason = "rate_limit"
+	case status == 429:
+		reason = "rate_limit"
+	case status == 403:
+		reason = "permission"
+	}
+	c.Metrics.Inc("driveshift_drive_api_requests_total",
+		map[string]string{"operation": op, "status": statusLabel, "reason": reason}, 1)
+	c.Metrics.Observe("driveshift_drive_api_request_duration_seconds",
+		map[string]string{"operation": op}, dur.Seconds())
 }
 
 func New(id, secret string) *Client {
@@ -75,9 +109,29 @@ type TokenResponse struct {
 type HTTPError struct {
 	Status int
 	Body   string
+	// RetryAfter is the parsed Retry-After response header (FR14 §3.2/E5),
+	// 0 when absent/unparseable.
+	RetryAfter time.Duration
 }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("google http %d: %s", e.Status, e.Body) }
+
+// parseRetryAfter reads a Retry-After header in delta-seconds or HTTP-date
+// form (FR14 E5). Absurd values are returned as-is; the policy caps them.
+func parseRetryAfter(v string) time.Duration {
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && secs >= 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
 
 func (c *Client) postToken(ctx context.Context, form url.Values) (*TokenResponse, error) {
 	form.Set("client_id", c.ID)
@@ -87,14 +141,17 @@ func (c *Client) postToken(ctx context.Context, form url.Values) (*TokenResponse
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	start := time.Now()
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		c.record("token", 0, "", time.Since(start))
 		return nil, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	c.record("token", resp.StatusCode, string(body), time.Since(start))
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{Status: resp.StatusCode, Body: truncate(string(body), 300)}
+		return nil, &HTTPError{Status: resp.StatusCode, Body: redact.Truncate(string(body), 300), RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	var tr TokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
@@ -150,14 +207,17 @@ func (c *Client) UserInfo(ctx context.Context, accessToken string) (*UserInfo, e
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
+	start := time.Now()
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		c.record("userinfo", 0, "", time.Since(start))
 		return nil, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	c.record("userinfo", resp.StatusCode, string(body), time.Since(start))
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{Status: resp.StatusCode, Body: truncate(string(body), 300)}
+		return nil, &HTTPError{Status: resp.StatusCode, Body: redact.Truncate(string(body), 300), RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	var ui UserInfo
 	if err := json.Unmarshal(body, &ui); err != nil {
@@ -194,14 +254,17 @@ func (c *Client) About(ctx context.Context, accessToken string) (*About, error) 
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
+	start := time.Now()
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		c.record("about", 0, "", time.Since(start))
 		return nil, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	c.record("about", resp.StatusCode, string(body), time.Since(start))
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{Status: resp.StatusCode, Body: truncate(string(body), 300)}
+		return nil, &HTTPError{Status: resp.StatusCode, Body: redact.Truncate(string(body), 300), RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	var ab About
 	if err := json.Unmarshal(body, &ab); err != nil {
@@ -252,14 +315,17 @@ func (c *Client) storageQuotaOnce(ctx context.Context, accessToken string) (*Sto
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
+	start := time.Now()
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		c.record("about", 0, "", time.Since(start))
 		return nil, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	c.record("about", resp.StatusCode, string(body), time.Since(start))
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{Status: resp.StatusCode, Body: truncate(string(body), 300)}
+		return nil, &HTTPError{Status: resp.StatusCode, Body: redact.Truncate(string(body), 300), RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	var out struct {
 		StorageQuota StorageQuota `json:"storageQuota"`

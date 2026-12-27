@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds all runtime configuration (env-only, FR17 §3.5).
@@ -37,6 +38,18 @@ type Config struct {
 	// default 25 MB); PreviewPDFMaxBytes caps PDF/media streams (default 100 MB).
 	PreviewMaxBytes    int64
 	PreviewPDFMaxBytes int64
+
+	// FR10 background processing: RabbitMQ wakeup broker (empty = DB polling
+	// only, which is sufficient alone per §3.4 but slower to wake), outbox
+	// publisher poll interval, and the per-Google-account in-flight cap.
+	RabbitMQURL              string
+	OutboxPollInterval       time.Duration
+	GoogleAccountConcurrency int
+
+	// FR17: optional bearer token protecting GET /metrics (empty = open,
+	// loopback dev only); retention sweeper horizon in days (0 = off).
+	MetricsToken  string
+	RetentionDays int
 }
 
 func envInt64(key string, def int64) (int64, error) {
@@ -89,7 +102,7 @@ func Load() (*Config, error) {
 		Env:                 envOr("APP_ENV", "local"),
 		HTTPAddr:            envOr("HTTP_ADDR", ":8080"),
 		WorkerAddr:          envOr("WORKER_HTTP_ADDR", ":8081"),
-		DatabaseURL:         os.Getenv("DATABASE_URL"),
+		DatabaseURL:         strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		FrontendURL:         strings.TrimRight(envOr("FRONTEND_BASE_URL", "http://localhost:3000"), "/"),
 		PublicAPIURL:        strings.TrimRight(envOr("PUBLIC_API_BASE_URL", "http://localhost:8080"), "/"),
 		GoogleClientID:      os.Getenv("GOOGLE_CLIENT_ID"),
@@ -101,7 +114,7 @@ func Load() (*Config, error) {
 	if cfg.DatabaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
-	keyB64 := os.Getenv("TOKEN_ENCRYPTION_KEY")
+	keyB64 := strings.TrimSpace(os.Getenv("TOKEN_ENCRYPTION_KEY"))
 	if keyB64 == "" {
 		return nil, fmt.Errorf("TOKEN_ENCRYPTION_KEY is required (base64-encoded 32-byte key)")
 	}
@@ -120,6 +133,28 @@ func Load() (*Config, error) {
 	}
 	if cfg.PreviewPDFMaxBytes, err = envInt64("PREVIEW_PDF_MAX_BYTES", 100<<20); err != nil {
 		return nil, err
+	}
+	cfg.RabbitMQURL = strings.TrimSpace(os.Getenv("RABBITMQ_URL"))
+	cfg.OutboxPollInterval = time.Second
+	if v := strings.TrimSpace(os.Getenv("OUTBOX_POLL_INTERVAL")); v != "" {
+		d, derr := time.ParseDuration(v)
+		if derr != nil || d <= 0 {
+			return nil, fmt.Errorf("OUTBOX_POLL_INTERVAL must be a positive duration (e.g. 1s)")
+		}
+		cfg.OutboxPollInterval = d
+	}
+	acctConc, err := envInt64("GOOGLE_ACCOUNT_CONCURRENCY", 4)
+	if err != nil {
+		return nil, err
+	}
+	cfg.GoogleAccountConcurrency = int(acctConc)
+	cfg.MetricsToken = strings.TrimSpace(os.Getenv("METRICS_TOKEN"))
+	if v := strings.TrimSpace(os.Getenv("RETENTION_DAYS")); v != "" {
+		n, derr := strconv.Atoi(v)
+		if derr != nil || n < 0 {
+			return nil, fmt.Errorf("RETENTION_DAYS must be a non-negative integer (0 = off)")
+		}
+		cfg.RetentionDays = n
 	}
 	if cfg.GoogleClientID == "" || cfg.GoogleClientSecret == "" {
 		// Auth endpoints will fail at redirect time; health endpoints still work.

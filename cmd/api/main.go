@@ -12,10 +12,14 @@ import (
 
 	"driveshift/internal/accounts"
 	"driveshift/internal/adapters/googledrive"
+	"driveshift/internal/audit"
 	"driveshift/internal/auth"
 	"driveshift/internal/config"
 	"driveshift/internal/crypto"
 	"driveshift/internal/database"
+	"driveshift/internal/metrics"
+	"driveshift/internal/migrations"
+	"driveshift/internal/queue"
 	"driveshift/internal/server"
 )
 
@@ -48,14 +52,22 @@ func main() {
 		os.Exit(1)
 	}
 	google := googledrive.New(cfg.GoogleClientID, cfg.GoogleClientSecret)
+	// FR17 §3.3: one registry per process, shared by the HTTP counters and
+	// the Drive adapter so a single /metrics scrape covers both.
+	reg := metrics.New()
+	google.Metrics = reg
+	acctSvc := &accounts.Service{
+		Pool: pool, Box: box, Google: google, CursorBox: cursorBox,
+		PreviewMaxBytes: cfg.PreviewMaxBytes, PreviewPDFMaxBytes: cfg.PreviewPDFMaxBytes,
+	}
 	srv := &server.Server{
-		Cfg:  cfg,
-		Auth: &auth.Store{Pool: pool},
-		Accounts: &accounts.Service{
-			Pool: pool, Box: box, Google: google, CursorBox: cursorBox,
-			PreviewMaxBytes: cfg.PreviewMaxBytes, PreviewPDFMaxBytes: cfg.PreviewPDFMaxBytes,
-		},
-		Google: google,
+		Cfg:        cfg,
+		Auth:       &auth.Store{Pool: pool},
+		Accounts:   acctSvc,
+		Google:     google,
+		Migrations: &migrations.Service{Pool: pool, Accounts: acctSvc, Google: google},
+		Audit:      &audit.Writer{Pool: pool},
+		Metrics:    reg,
 	}
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -73,6 +85,12 @@ func main() {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// FR10 outbox publisher: drains migration_outbox to RabbitMQ wakeups
+	// from inside the API process (no-op polling when RABBITMQ_URL unset).
+	publisher := &queue.Publisher{Pool: pool, URL: cfg.RabbitMQURL, Interval: cfg.OutboxPollInterval, Logger: logger}
+	go publisher.Run(sigCtx)
+
 	<-sigCtx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

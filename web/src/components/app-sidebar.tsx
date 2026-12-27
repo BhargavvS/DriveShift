@@ -8,6 +8,7 @@ import {
   LayoutGridIcon,
   LogOutIcon,
   PlusIcon,
+  UsersRoundIcon,
 } from "lucide-react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -30,6 +31,7 @@ import { cn } from "@/lib/utils";
 const NAV = [
   { title: "Dashboard", href: "/dashboard", icon: LayoutGridIcon },
   { title: "Migrate", href: "/migrate", icon: ArrowLeftRightIcon },
+  { title: "Accounts", href: "/accounts", icon: UsersRoundIcon },
   { title: "History", href: "/history", icon: HistoryIcon },
 ];
 
@@ -73,7 +75,10 @@ export function AppSidebar() {
           <SidebarGroupContent>
             <SidebarMenu>
               {NAV.map((item) => {
-                const active = pathname === item.href;
+                const active =
+                  item.href === "/history"
+                    ? pathname.startsWith("/history")
+                    : pathname === item.href;
                 return (
                   <SidebarMenuItem key={item.href}>
                     <SidebarMenuButton

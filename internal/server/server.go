@@ -15,15 +15,65 @@ import (
 
 	"driveshift/internal/accounts"
 	"driveshift/internal/adapters/googledrive"
+	"driveshift/internal/audit"
 	"driveshift/internal/auth"
 	"driveshift/internal/config"
+	"driveshift/internal/metrics"
+	"driveshift/internal/migrations"
+	"driveshift/internal/queue"
 )
 
 type Server struct {
-	Cfg      *config.Config
-	Auth     *auth.Store
-	Accounts *accounts.Service
-	Google   *googledrive.Client
+	Cfg        *config.Config
+	Auth       *auth.Store
+	Accounts   *accounts.Service
+	Google     *googledrive.Client
+	Migrations *migrations.Service
+	Audit      *audit.Writer
+	Metrics    *metrics.Registry
+
+	// DisableRateLimits turns off the FR17 §3.4 buckets (integration suites
+	// hammer endpoints far past production rates; TC-FR17-03 flips it back
+	// on to assert the 429 path).
+	DisableRateLimits bool
+
+	limits *limiters
+}
+
+func (s *Server) metricsHandler() http.Handler {
+	reg := s.Metrics
+	if reg == nil {
+		reg = metrics.New()
+	}
+	var collectors []metrics.Collector
+	if s.Accounts != nil && s.Accounts.Pool != nil {
+		collectors = append(collectors, metrics.DBCollectors(s.Accounts.Pool))
+	}
+	if s.Cfg != nil && s.Cfg.RabbitMQURL != "" {
+		url := s.Cfg.RabbitMQURL
+		collectors = append(collectors, func() []metrics.Sample {
+			if n, err := queue.Depth(url); err == nil {
+				return []metrics.Sample{{Name: "driveshift_queue_depth", Value: float64(n)}}
+			}
+			return nil
+		})
+	}
+	token := ""
+	if s.Cfg != nil {
+		token = s.Cfg.MetricsToken
+	}
+	return reg.HTTPHandler(token, collectors...)
+}
+
+func (s *Server) auditBestEffort(ctx context.Context, e audit.Entry) {
+	if s.Audit != nil {
+		s.Audit.WriteBestEffort(ctx, e)
+	}
+}
+
+func requestIDOf(r *http.Request) string {
+	v, _ := r.Context().Value(ctxRequestID).(string)
+	return v
 }
 
 type ctxKey string
@@ -45,6 +95,7 @@ type errBody struct {
 
 type errDetail struct {
 	Field  string `json:"field,omitempty"`
+	ItemID string `json:"itemId,omitempty"`
 	Reason string `json:"reason"`
 }
 
@@ -67,29 +118,44 @@ func writeErr(w http.ResponseWriter, r *http.Request, status int, code, msg stri
 }
 
 func (s *Server) Handler() http.Handler {
+	// Buckets are only allocated when throttling is on (TC-FR17-03).
+	if s.limits == nil && !s.limitsDisabled() {
+		s.limits = newLimiters()
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "alive"})
 	})
 	mux.HandleFunc("GET /health/ready", s.ready)
-	mux.HandleFunc("GET /api/v1/auth/login", s.loginStart)
+	mux.HandleFunc("GET /api/v1/auth/login", s.limitBy("authStart", s.loginStart))
 	mux.HandleFunc("GET /api/v1/auth/google/callback", s.loginCallback)
 	mux.HandleFunc("GET /api/v1/accounts/google/callback", s.withAuth(s.connectCallback))
 
-	mux.HandleFunc("GET /api/v1/me", s.withAuth(s.me))
+	mux.HandleFunc("GET /api/v1/me", s.withAuth(s.limitBy("general", s.me)))
 	mux.HandleFunc("POST /api/v1/auth/logout", s.withAuth(s.logout))
-	mux.HandleFunc("POST /api/v1/accounts/google/connect", s.withAuth(s.connectStart))
-	mux.HandleFunc("GET /api/v1/accounts", s.withAuth(s.listAccounts))
-	mux.HandleFunc("GET /api/v1/accounts/{accountId}", s.withAuth(s.getAccount))
-	mux.HandleFunc("POST /api/v1/accounts/{accountId}/validate", s.withAuth(s.validateAccount))
-	mux.HandleFunc("GET /api/v1/accounts/{accountId}/storage", s.withAuth(s.accountStorage))
-	mux.HandleFunc("DELETE /api/v1/accounts/{accountId}", s.withAuth(s.disconnectAccount))
-	mux.HandleFunc("GET /api/v1/accounts/{accountId}/files", s.withAuth(s.listFiles))
-	mux.HandleFunc("GET /api/v1/accounts/{accountId}/files/{fileId}", s.withAuth(s.fileMetadata))
-	mux.HandleFunc("GET /api/v1/accounts/{accountId}/files/{fileId}/preview", s.withAuth(s.filePreview))
-	mux.HandleFunc("GET /api/v1/accounts/{accountId}/search", s.withAuth(s.searchFiles))
+	mux.HandleFunc("POST /api/v1/accounts/google/connect", s.withAuth(s.limitBy("authStart", s.connectStart)))
+	mux.HandleFunc("GET /api/v1/accounts", s.withAuth(s.limitBy("general", s.listAccounts)))
+	mux.HandleFunc("GET /api/v1/accounts/{accountId}", s.withAuth(s.limitBy("general", s.getAccount)))
+	mux.HandleFunc("POST /api/v1/accounts/{accountId}/validate", s.withAuth(s.limitBy("general", s.validateAccount)))
+	mux.HandleFunc("GET /api/v1/accounts/{accountId}/storage", s.withAuth(s.limitBy("general", s.accountStorage)))
+	mux.HandleFunc("DELETE /api/v1/accounts/{accountId}", s.withAuth(s.limitBy("general", s.disconnectAccount)))
+	mux.HandleFunc("GET /api/v1/accounts/{accountId}/files", s.withAuth(s.limitBy("general", s.listFiles)))
+	mux.HandleFunc("GET /api/v1/accounts/{accountId}/files/{fileId}", s.withAuth(s.limitBy("general", s.fileMetadata)))
+	mux.HandleFunc("GET /api/v1/accounts/{accountId}/files/{fileId}/preview", s.withAuth(s.limitBy("preview", s.filePreview)))
+	mux.HandleFunc("GET /api/v1/accounts/{accountId}/search", s.withAuth(s.limitBy("search", s.searchFiles)))
+	mux.HandleFunc("POST /api/v1/migrations", s.withAuth(s.limitBy("create", s.createMigration)))
+	mux.HandleFunc("GET /api/v1/migrations", s.withAuth(s.limitBy("general", s.listMigrations)))
+	mux.HandleFunc("GET /api/v1/migrations/{migrationId}", s.withAuth(s.limitBy("general", s.migrationDetail)))
+	mux.HandleFunc("GET /api/v1/migrations/{migrationId}/items", s.withAuth(s.limitBy("general", s.migrationItems)))
+	mux.HandleFunc("GET /api/v1/migrations/{migrationId}/audit", s.withAuth(s.limitBy("general", s.migrationAudit)))
+	mux.HandleFunc("POST /api/v1/migrations/{migrationId}/pause", s.withAuth(s.limitBy("control", s.pauseMigration)))
+	mux.HandleFunc("POST /api/v1/migrations/{migrationId}/resume", s.withAuth(s.limitBy("control", s.resumeMigration)))
+	mux.HandleFunc("POST /api/v1/migrations/{migrationId}/cancel", s.withAuth(s.limitBy("control", s.cancelMigration)))
+	mux.HandleFunc("POST /api/v1/migrations/{migrationId}/retry", s.withAuth(s.limitBy("control", s.retryMigration)))
+	mux.HandleFunc("POST /api/v1/migrations/{migrationId}/approval", s.withAuth(s.limitBy("control", s.approveMigration)))
+	mux.Handle("GET /metrics", s.metricsHandler())
 
-	return s.requestID(mux)
+	return s.securityHeaders(s.requestID(mux))
 }
 
 func (s *Server) requestID(next http.Handler) http.Handler {
@@ -102,6 +168,8 @@ func (s *Server) requestID(next http.Handler) http.Handler {
 			}
 		}
 		ctx := context.WithValue(r.Context(), ctxRequestID, rid)
+		// Same ID travels on the audit writer's context (FR17 §3.1).
+		ctx = audit.WithRequestID(ctx, rid)
 		w.Header().Set("X-Request-ID", rid)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -137,6 +205,28 @@ func sessionToken(r *http.Request) string {
 	return ""
 }
 
+// authViaCookie reports whether the caller authenticated with the ambient
+// session cookie (browser) rather than an explicit Authorization header.
+// Only cookie auth carries CSRF risk: a browser attaches it automatically,
+// so those requests must prove their Origin (FR1 §3.2 rule 10, FR17 §3.4).
+func authViaCookie(r *http.Request) bool {
+	c, err := r.Cookie("driveshift_session")
+	return err == nil && c.Value != ""
+}
+
+// originAllowed reports whether origin exactly matches the configured
+// frontend origin (scheme://host, no path, no wildcard).
+func (s *Server) originAllowed(origin string) bool {
+	if s.Cfg == nil || s.Cfg.FrontendURL == "" {
+		return false
+	}
+	front, err := url.Parse(s.Cfg.FrontendURL)
+	if err != nil || front.Scheme == "" || front.Host == "" {
+		return false
+	}
+	return origin == front.Scheme+"://"+front.Host
+}
+
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw := sessionToken(r)
@@ -145,15 +235,21 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "A valid DriveShift session is required.")
 			return
 		}
-		// CSRF: validate Origin on state-changing requests when present (FR1 rule 10).
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if origin := r.Header.Get("Origin"); origin != "" {
-				front, _ := url.Parse(s.Cfg.FrontendURL)
-				want := front.Scheme + "://" + front.Host
-				if origin != want {
-					writeErr(w, r, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Request origin is not allowed.")
-					return
-				}
+		// CSRF (FR1 rule 10 / apiDesign §1.6): state-changing requests must
+		// carry an allowlisted Origin. Cookie-authenticated requests must
+		// have it *present* (SameSite=Lax is only a backstop); a present
+		// Origin must always match, whatever the auth style. Bearer clients
+		// are non-browser and hold no ambient credentials, so a missing
+		// Origin is tolerated for them only. Checked before the handler.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			origin := r.Header.Get("Origin")
+			switch {
+			case origin != "" && !s.originAllowed(origin):
+				writeErr(w, r, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Request origin is not allowed.")
+				return
+			case origin == "" && authViaCookie(r):
+				writeErr(w, r, http.StatusForbidden, "FORBIDDEN_ORIGIN", "State-changing requests must send an allowlisted Origin header.")
+				return
 			}
 		}
 		ctx := context.WithValue(r.Context(), ctxUserID, userID)
@@ -213,6 +309,10 @@ func (s *Server) loginStart(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loginCallback(w http.ResponseWriter, r *http.Request) {
 	fail := func(code string) {
+		s.auditBestEffort(r.Context(), audit.Entry{
+			Actor: audit.SystemActor("auth"), Action: "auth.signin_failed",
+			Details: map[string]any{"reason": code}, RequestID: requestIDOf(r),
+		})
 		http.Redirect(w, r, s.frontendURL("/login?error="+code), http.StatusFound)
 	}
 	if errCode := r.URL.Query().Get("error"); errCode != "" {
@@ -253,6 +353,10 @@ func (s *Server) loginCallback(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true, Secure: s.Cfg.SessionCookieSecure,
 		SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,
 	})
+	s.auditBestEffort(r.Context(), audit.Entry{
+		UserID: &user.ID, Actor: audit.UserActor(user.ID), Action: "auth.signin",
+		RequestID: requestIDOf(r),
+	})
 	http.Redirect(w, r, s.frontendURL(st.ReturnTo), http.StatusFound)
 }
 
@@ -270,6 +374,11 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	uid := userIDOf(r)
+	s.auditBestEffort(r.Context(), audit.Entry{
+		UserID: &uid, Actor: audit.UserActor(uid), Action: "auth.signout",
+		RequestID: requestIDOf(r),
+	})
 	_ = s.Auth.RevokeSession(r.Context(), sessionToken(r))
 	http.SetCookie(w, &http.Cookie{
 		Name: "driveshift_session", Value: "", Path: "/",
@@ -357,6 +466,11 @@ func (s *Server) connectStart(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) connectCallback(w http.ResponseWriter, r *http.Request) {
 	fail := func(code string) {
+		uid := userIDOf(r)
+		s.auditBestEffort(r.Context(), audit.Entry{
+			UserID: &uid, Actor: audit.UserActor(uid), Action: "accounts.connect_failed",
+			Details: map[string]any{"reason": code}, RequestID: requestIDOf(r),
+		})
 		http.Redirect(w, r, s.frontendURL("/login?error="+code), http.StatusFound)
 	}
 	if r.URL.Query().Get("error") != "" {
@@ -382,11 +496,17 @@ func (s *Server) connectCallback(w http.ResponseWriter, r *http.Request) {
 		fail("oauth_failed")
 		return
 	}
-	if _, err := s.Accounts.UpsertConnected(r.Context(), userIDOf(r), ui.Sub, ui.Email, ui.Name, tok); err != nil {
+	acc, err := s.Accounts.UpsertConnected(r.Context(), userIDOf(r), ui.Sub, ui.Email, ui.Name, tok)
+	if err != nil {
 		slog.Error("connect upsert failed", "error", err)
 		fail("oauth_failed")
 		return
 	}
+	uid := userIDOf(r)
+	s.auditBestEffort(r.Context(), audit.Entry{
+		UserID: &uid, Actor: audit.UserActor(uid), Action: "accounts.connected",
+		Details: map[string]any{"accountId": acc.ID, "role": st.Role}, RequestID: requestIDOf(r),
+	})
 	http.Redirect(w, r, s.frontendURL(st.ReturnTo), http.StatusFound)
 }
 
@@ -430,6 +550,11 @@ func (s *Server) validateAccount(w http.ResponseWriter, r *http.Request) {
 	if status == "REAUTH_REQUIRED" {
 		resp["reason"] = "Google rejected the stored credentials. Reconnect this account."
 	}
+	uid := userIDOf(r)
+	s.auditBestEffort(r.Context(), audit.Entry{
+		UserID: &uid, Actor: audit.UserActor(uid), Action: "accounts.validated",
+		Details: map[string]any{"accountId": acc.ID, "status": status}, RequestID: requestIDOf(r),
+	})
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -614,7 +739,7 @@ func sanitizeFilename(name, mime string) (ascii string, utf8Name string) {
 	var b strings.Builder
 	for _, r := range s {
 		switch {
-		case r < 128 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' || r == ' '):
+		case r < 128 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' || r == ' ' || r == ':'):
 			b.WriteRune(r)
 		default:
 			b.WriteRune('_')
@@ -676,6 +801,268 @@ func rfc5987Encode(s string) string {
 	return b.String()
 }
 
+// createMigration serves FR9: synchronous validation, then one atomic
+// creation transaction (idempotency + QUEUED migration + root rows +
+// outbox event) answering 202. Google failures are retryable 502s with
+// nothing created; replays with the same key+body return the same 202.
+func (s *Server) createMigration(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if !migrations.ValidUUID(key) {
+		writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "A UUID Idempotency-Key header is required.",
+			errDetail{Field: "Idempotency-Key", Reason: "must be a UUID"})
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	var req migrations.CreateRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Request body must be a valid JSON migration object.")
+		return
+	}
+	res, failure := s.Migrations.Create(r.Context(), userIDOf(r), key, &req)
+	if failure != nil {
+		details := make([]errDetail, 0, len(failure.Details))
+		for _, d := range failure.Details {
+			details = append(details, errDetail{Field: d.Field, ItemID: d.ItemID, Reason: d.Reason})
+		}
+		switch failure.Kind {
+		case migrations.KindValidation:
+			writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "The request is invalid.", details...)
+		case migrations.KindNotFound:
+			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "Account not found.", details...)
+		case migrations.KindAccount:
+			writeErr(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "The selected accounts cannot be used for a migration.", details...)
+		case migrations.KindUnprocessable:
+			writeErr(w, r, http.StatusUnprocessableEntity, "UNPROCESSABLE_SELECTION", "Some selected items cannot be migrated.", details...)
+		case migrations.KindConflict:
+			writeErr(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "This idempotency key was already used with a different request.", details...)
+		default:
+			writeErr(w, r, http.StatusBadGateway, "UPSTREAM_UNAVAILABLE", "Google could not be reached; nothing was created and the request is safe to retry with the same idempotency key.")
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"migrationId":  res.MigrationID,
+		"status":       res.Status,
+		"currentPhase": res.CurrentPhase,
+		"createdAt":    res.CreatedAt.UTC().Format(time.RFC3339),
+	})
+}
+
+// --- FR16 reads & controls -----------------------------------------------------
+
+func parsePagination(w http.ResponseWriter, r *http.Request) (page, size int, ok bool) {
+	page, size = 1, 20
+	q := r.URL.Query()
+	if v := q.Get("page"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "page must be a positive integer.",
+				errDetail{Field: "page", Reason: "must be a positive integer"})
+			return 0, 0, false
+		}
+		page = n
+	}
+	if v := q.Get("pageSize"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "pageSize must be a positive integer.",
+				errDetail{Field: "pageSize", Reason: "must be a positive integer"})
+			return 0, 0, false
+		}
+		size = n
+		if size > 100 {
+			size = 100
+		}
+	}
+	return page, size, true
+}
+
+func pageEnvelope(page, size int, total int64, items any) map[string]any {
+	return map[string]any{
+		"items": items,
+		"pagination": map[string]any{
+			"page": page, "pageSize": size, "total": total,
+		},
+	}
+}
+
+// mapControlFailure writes the FR16 control/read error envelope.
+func (s *Server) mapControlFailure(w http.ResponseWriter, r *http.Request, f *migrations.Failure) {
+	details := make([]errDetail, 0, len(f.Details))
+	for _, d := range f.Details {
+		details = append(details, errDetail{Field: d.Field, ItemID: d.ItemID, Reason: d.Reason})
+	}
+	switch f.Kind {
+	case migrations.KindValidation:
+		writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "The request is invalid.", details...)
+	case migrations.KindNotFound:
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "Migration not found.", details...)
+	case migrations.KindStateConflict:
+		writeErr(w, r, http.StatusConflict, "STATE_CONFLICT", "The migration's current state does not allow this operation.", details...)
+	case migrations.KindUnprocessable:
+		writeErr(w, r, http.StatusUnprocessableEntity, "UNPROCESSABLE_SELECTION", "The selection cannot be processed as requested.", details...)
+	default:
+		writeErr(w, r, http.StatusBadGateway, "UPSTREAM_UNAVAILABLE", "The request could not be completed; please retry.")
+	}
+}
+
+func (s *Server) listMigrations(w http.ResponseWriter, r *http.Request) {
+	page, size, ok := parsePagination(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	var from, to *time.Time
+	for _, param := range []struct {
+		name string
+		dst  **time.Time
+	}{{"from", &from}, {"to", &to}} {
+		if v := q.Get(param.name); v != "" {
+			t, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", param.name+" must be an RFC3339 timestamp.",
+					errDetail{Field: param.name, Reason: "must be an RFC3339 timestamp"})
+				return
+			}
+			*param.dst = &t
+		}
+	}
+	items, total, f := s.Migrations.List(r.Context(), userIDOf(r), migrations.ListFilter{
+		Status: q.Get("status"), From: from, To: to, Page: page, PageSize: size,
+	})
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusOK, pageEnvelope(page, size, total, items))
+}
+
+func (s *Server) migrationDetail(w http.ResponseWriter, r *http.Request) {
+	d, f := s.Migrations.Detail(r.Context(), userIDOf(r), r.PathValue("migrationId"))
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) migrationItems(w http.ResponseWriter, r *http.Request) {
+	page, size, ok := parsePagination(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	items, total, f := s.Migrations.Items(r.Context(), userIDOf(r), r.PathValue("migrationId"), migrations.ItemFilter{
+		EntryType: q.Get("entryType"), CopyStatus: q.Get("copyStatus"),
+		VerificationStatus: q.Get("verificationStatus"), Q: q.Get("q"),
+		Page: page, PageSize: size,
+	})
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusOK, pageEnvelope(page, size, total, items))
+}
+
+func (s *Server) migrationAudit(w http.ResponseWriter, r *http.Request) {
+	page, size, ok := parsePagination(w, r)
+	if !ok {
+		return
+	}
+	items, total, f := s.Migrations.Audit(r.Context(), userIDOf(r), r.PathValue("migrationId"),
+		r.URL.Query().Get("action"), page, size)
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusOK, pageEnvelope(page, size, total, items))
+}
+
+// controlReason parses an optional {reason} body for pause/cancel.
+func controlReason(w http.ResponseWriter, r *http.Request) (string, bool) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return "", true
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Request body must be valid JSON.")
+		return "", false
+	}
+	return req.Reason, true
+}
+
+func (s *Server) pauseMigration(w http.ResponseWriter, r *http.Request) {
+	reason, ok := controlReason(w, r)
+	if !ok {
+		return
+	}
+	res, f := s.Migrations.Pause(r.Context(), userIDOf(r), r.PathValue("migrationId"), reason)
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"migrationId": res.MigrationID, "status": res.Status})
+}
+
+func (s *Server) resumeMigration(w http.ResponseWriter, r *http.Request) {
+	res, f := s.Migrations.Resume(r.Context(), userIDOf(r), r.PathValue("migrationId"))
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"migrationId": res.MigrationID, "status": res.Status})
+}
+
+func (s *Server) cancelMigration(w http.ResponseWriter, r *http.Request) {
+	reason, ok := controlReason(w, r)
+	if !ok {
+		return
+	}
+	res, f := s.Migrations.Cancel(r.Context(), userIDOf(r), r.PathValue("migrationId"), reason)
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"migrationId": res.MigrationID, "status": res.Status})
+}
+
+func (s *Server) retryMigration(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	var req migrations.RetryRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Request body must be a valid JSON retry object.")
+		return
+	}
+	res, f := s.Migrations.Retry(r.Context(), userIDOf(r), r.PathValue("migrationId"), &req)
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"migrationId": res.MigrationID, "status": res.Status, "scheduledItems": res.ScheduledItems,
+	})
+}
+
+func (s *Server) approveMigration(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	var req migrations.ApprovalRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Request body must be a valid JSON approval object.")
+		return
+	}
+	res, f := s.Migrations.Approve(r.Context(), userIDOf(r), r.PathValue("migrationId"), &req)
+	if f != nil {
+		s.mapControlFailure(w, r, f)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"migrationId": res.MigrationID, "approvalStatus": res.ApprovalStatus, "cleanupStatus": res.CleanupStatus,
+	})
+}
+
 func (s *Server) disconnectAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Confirm bool `json:"confirm"`
@@ -699,5 +1086,10 @@ func (s *Server) disconnectAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	uid := userIDOf(r)
+	s.auditBestEffort(r.Context(), audit.Entry{
+		UserID: &uid, Actor: audit.UserActor(uid), Action: "accounts.disconnected",
+		Details: map[string]any{"accountId": acc.ID}, RequestID: requestIDOf(r),
+	})
 	writeJSON(w, http.StatusOK, acc)
 }
