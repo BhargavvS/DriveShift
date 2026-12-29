@@ -225,10 +225,31 @@ export default function DashboardPage() {
             </CardHeader>
             <CardContent className="flex flex-col gap-1">
               {attentionMigrations.length === 0 && reauthAccounts.length === 0 ? (
-                <p className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
-                  <CheckCircle2Icon className="size-4 text-emerald-500" />
-                  All clear — nothing needs your action.
-                </p>
+                <div className="relative overflow-hidden rounded-xl border border-emerald-500/20 bg-gradient-to-br from-emerald-500/12 via-transparent to-cyan-500/12 px-4 py-6 text-center">
+                  <div className="pointer-events-none absolute -top-10 -right-10 size-24 rounded-full bg-emerald-400/15 blur-2xl" />
+                  <div className="pointer-events-none absolute -bottom-12 -left-8 size-24 rounded-full bg-cyan-400/15 blur-2xl" />
+                  <div className="relative flex flex-col items-center gap-2">
+                    <span className="flex size-11 items-center justify-center rounded-full bg-emerald-500/15 ring-1 ring-emerald-500/30">
+                      <CheckCircle2Icon className="size-5 text-emerald-500" />
+                    </span>
+                    <p className="text-sm font-semibold">You&apos;re all caught up</p>
+                    <p className="max-w-56 text-xs leading-relaxed text-muted-foreground">
+                      Every migration is on track and every connected account
+                      is healthy.
+                    </p>
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+                      <span className="rounded-full border bg-background/60 px-2 py-0.5 font-mono text-[10px] text-muted-foreground backdrop-blur">
+                        {completedCount} completed
+                      </span>
+                      <span className="rounded-full border bg-background/60 px-2 py-0.5 font-mono text-[10px] text-muted-foreground backdrop-blur">
+                        {accounts.filter((a) => a.status === "ACTIVE").length} accounts healthy
+                      </span>
+                      <span className="rounded-full border bg-background/60 px-2 py-0.5 font-mono text-[10px] text-muted-foreground backdrop-blur">
+                        {filesTransferred.toLocaleString()} files verified
+                      </span>
+                    </div>
+                  </div>
+                </div>
               ) : (
                 <>
                   {attentionMigrations.map((m) => (
