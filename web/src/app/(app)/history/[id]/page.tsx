@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { ArrowLeftIcon, ArrowLeftRightIcon, HistoryIcon } from "lucide-react";
 import { FileIconTile } from "@/components/file-icon";
@@ -118,6 +118,32 @@ export default function MigrationDetailPage() {
   // Polled detail is authoritative while loading/refreshing; the override only
   // bridges the brief gap right after a control POST, before the next poll.
   const status = (detail?.status ?? statusOverride ?? "QUEUED") as MigrationStatus;
+
+  // Items/audit otherwise load once and freeze at their mount-time snapshot
+  // (e.g. PENDING while the worker copies). Poll silently until terminal so
+  // progress, verification pills, and audit events stay current.
+  const statusRef = useRef(status);
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+  useEffect(() => {
+    const t = window.setInterval(async () => {
+      if (["COMPLETED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED"].includes(statusRef.current)) {
+        return;
+      }
+      try {
+        const [itemsRes, auditRes] = await Promise.all([
+          apiFetch<ApiEnvelope<ApiItem>>(`/api/v1/migrations/${id}/items?pageSize=50`),
+          apiFetch<ApiEnvelope<ApiAudit>>(`/api/v1/migrations/${id}/audit?pageSize=50`),
+        ]);
+        setItems(itemsRes.items);
+        setAudit(auditRes.items);
+      } catch {
+        // Keep last good data; next tick retries.
+      }
+    }, 4000);
+    return () => window.clearInterval(t);
+  }, [id]);
 
   async function control(path: string, payload?: unknown, label?: string) {
     setBusy(label ?? path);

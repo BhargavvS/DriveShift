@@ -95,5 +95,42 @@ export function useMigrationsList() {
 
   const hasMore = migrations.length < total;
 
+  // Poll while anything is non-terminal so the History list does not freeze
+  // on its mount-time snapshot (a migration finishing server-side must show
+  // up without a manual refresh).
+  const refresh = useCallback(async () => {
+    try {
+      const items: ApiMigration[] = [];
+      let latestTotal = total;
+      for (let p = 1; p <= pageRef.current; p++) {
+        const migs = await apiFetch<ApiEnvelope<ApiMigration>>(
+          `/api/v1/migrations?page=${p}&pageSize=${PAGE_SIZE}`,
+        );
+        items.push(...migs.items);
+        latestTotal = migs.pagination?.total ?? latestTotal;
+      }
+      setMigrations(items.map((m) => mapMigration(m, accountsByIdRef.current)));
+      setTotal(latestTotal);
+    } catch {
+      // Keep showing last good data; next tick retries.
+    }
+  }, [total]);
+
+  useEffect(() => {
+    if (state !== "ready") return;
+    const ACTIVE = new Set([
+      "QUEUED",
+      "SCANNING",
+      "IN_PROGRESS",
+      "PAUSED",
+      "ACTION_REQUIRED",
+      "AWAITING_APPROVAL",
+      "CANCEL_REQUESTED",
+    ]);
+    if (!migrations.some((m) => ACTIVE.has(m.status))) return;
+    const t = window.setInterval(() => void refresh(), 4000);
+    return () => window.clearInterval(t);
+  }, [state, migrations, refresh]);
+
   return { state, migrations, accounts, total, hasMore, loadingMore, loadMore, error, retry };
 }
