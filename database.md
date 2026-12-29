@@ -328,7 +328,9 @@ CREATE TABLE migration_outbox (
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     published_at    TIMESTAMPTZ,
     last_error      TEXT,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+                    -- stamped on claim/publish/failure; stale-PUBLISHING recovery keys off it (added by migration 002)
 );
 CREATE INDEX idx_outbox_pending
     ON migration_outbox(status, next_attempt_at, created_at);
@@ -352,6 +354,8 @@ CREATE TABLE migration_approvals (
                     CHECK (action IN ('KEEP_SOURCE', 'TRASH_SOURCE')),
     scope           JSONB NOT NULL DEFAULT '{}'::jsonb,
         -- snapshot: {rootItemIds:[…], eligibleItemIds:[…], evaluatedAt}
+        -- eligibleItemIds may also include STRUCTURAL ancestor folder ids
+        -- (empty shells trashed only after a live Drive emptiness check, FR15)
     approved_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

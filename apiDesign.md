@@ -124,7 +124,7 @@ session → `401` otherwise. Every resource ID is ownership-scoped → `404`.
 
 ### `GET /api/v1/accounts` — list connected accounts
 - **Auth:** session. **Query:** `status` (optional filter).
-- **Success `200`:** `{ "items": [ { "id", "provider": "GOOGLE", "email", "displayName", "status", "grantedScopes": […], "canSource": bool, "canDestination": bool, "lastValidatedAt", "lastTokenRefreshAt" } ] }` — never any token material.
+- **Success `200`:** `{ "items": [ { "id", "provider": "GOOGLE", "email", "displayName", "status", "grantedScopes": […], "canSource": bool, "canDestination": bool, "lastValidatedAt", "lastTokenRefreshAt", "createdAt" } ] }` — never any token material.
 - **Errors:** `401`.
 
 ### `GET /api/v1/accounts/{accountId}` — one account
@@ -190,9 +190,9 @@ session → `401` otherwise. Every resource ID is ownership-scoped → `404`.
   { "sourceAccountId": "uuid", "destinationAccountId": "uuid",
     "destinationFolderId": null, "folderStructure": "PRESERVE",
     "selectedItems": [ {"id": "drv-file", "type": "FILE"}, {"id": "drv-folder", "type": "FOLDER"} ],
-    "options": { "verifyChecksumsWhenAvailable": true, "includeShortcuts": false, "sourceCleanup": "KEEP_SOURCE" } }
+    "options": { "verifyChecksumsWhenAvailable": true, "includeShortcuts": false, "sourceCleanup": "KEEP_SOURCE", "autoShareWithDestination": false } }
   ```
-  `destinationFolderId` must be absent/null in MVP (server resolves destination root ID — FR7). `options` optional; defaults shown.
+  `destinationFolderId` must be absent/null in MVP (server resolves destination root ID — FR7). `options` optional; defaults shown. `autoShareWithDestination: true` opts into granting the destination account `reader` access to owned roots (`permissions.create` as source, no notification) before the destination-access check — best-effort; unshared/unowned roots still fail that check with per-item details.
 - **Success `202`:**
   ```json
   { "migrationId": "uuid", "status": "QUEUED", "currentPhase": "SCAN", "createdAt": "2026-12-20T10:00:00Z" }
@@ -202,7 +202,7 @@ session → `401` otherwise. Every resource ID is ownership-scoped → `404`.
 
 ### `GET /api/v1/migrations` — history list (FR16)
 - **Auth:** session. **Query:** `page`, `pageSize`, `status`, `from`, `to` (ISO timestamps).
-- **Success `200`:** `{ "items": [ { "id", "status", "currentPhase", "folderStructure", "totalItems", "verifiedFiles", "verifiedFolders", "failedItems", "createdAt" } ], "pagination": {…} }` (newest first).
+- **Success `200`:** `{ "items": [ { "id", "status", "currentPhase", "folderStructure", "sourceAccountId", "destinationAccountId", "sourceEmail", "destinationEmail", "totalItems", "totalFiles", "totalFolders", "verifiedFiles", "verifiedFolders", "failedItems", "createdAt" } ], "pagination": {…} }` (newest first; counts row-derived, emails from the connected-account rows).
 
 ### `GET /api/v1/migrations/{migrationId}` — detail & progress (FR16 §3.2)
 - **Auth:** session+ownership. **Success `200`:**
@@ -224,14 +224,14 @@ session → `401` otherwise. Every resource ID is ownership-scoped → `404`.
 
 ### `GET /api/v1/migrations/{migrationId}/audit` — audit timeline (FR16/FR17)
 - **Auth:** session+ownership. **Query:** `page`, `pageSize`, `action` (optional prefix filter).
-- **Success `200`:** `{ "items": [ { "id", "actor", "action", "details", "createdAt" } ], "pagination": {…} }` (details already secret-free per FR17).
+- **Success `200`:** `{ "items": [ { "id" (UUID string), "actor", "action", "details", "createdAt" } ], "pagination": {…} }` (details already secret-free per FR17).
 
 ### Controls (all `POST`, session+ownership+Origin; transitions per FR16 §3.3)
 
 | Endpoint | Body | Success | Errors |
 |---|---|---|---|
 | `…/migrations/{id}/pause` | `{ "reason"?: string }` | `202 {migrationId, status:"PAUSED"}` | `409 STATE_CONFLICT` (terminal/already paused) |
-| `…/migrations/{id}/resume` | `{}` | `202 {migrationId, status:"QUEUED"}` (worker re-dispatches current phase) | `409` (not paused/blocked), `409` (account still `REAUTH_REQUIRED`) |
+| `…/migrations/{id}/resume` | `{}` | `202 {migrationId, status:"QUEUED"}` (worker re-dispatches current phase; a seed-failed scan with zero tasks resets to `QUEUED`/`PENDING` and re-seeds) | `409` (not paused/blocked), `409` (account still `REAUTH_REQUIRED`) |
 | `…/migrations/{id}/cancel` | `{ "reason"?: string }` | `202 {migrationId, status:"CANCEL_REQUESTED"}` — *reported* status until the coordinator finalises `CANCELLED` once in-flight work settles (FR16 E3) | `409` (already terminal) |
 | `…/migrations/{id}/retry` | `{ "itemIds": ["uuid"] , "includeBlockedDependents": true }` **or** `{ "retryAllEligible": true }` | `202 {migrationId, status:"QUEUED", scheduledItems: n}` — exactly the eligible units reset (FR14 §3.4; verified items refused/listed under `details`) | `400` (empty selection), `404`, `409` (unit ineligible — e.g. blocked child of failed parent, details name the blocker) |
 | `…/migrations/{id}/approval` | `{ "action": "TRASH_SOURCE", "scope": { "verifiedOnly": true }, "confirm": true }` | `202 {migrationId, approvalStatus:"RECORDED", cleanupStatus:"QUEUED"}` (`KEEP_SOURCE` → `"cleanupStatus":"NOT_STARTED"`, terminal) | `400` (missing `confirm:true`), `409` (already approved / wrong state), `422` (no eligible verified items for TRASH) — semantics FR15 §3.1 |

@@ -22,9 +22,9 @@
 | D-01 | Copy model = **approach 1**: user shares selected source items with the destination account; worker calls `files.create`/`files.copy` **authenticated as destination**, server-to-server with Google. File bytes never pass through DriveShift. | Destination must actually have access to source items; preflight verifies this; inaccessible items = reported failure, never fake success. Google tokens are only ever sent **worker/API → Google**, never to the browser. |
 | D-02 | **PRESERVE** recreates the full path from My Drive root for individually selected files (structural ancestor folders). | Scanner must walk *up* a selected file's parent chain as well as *down* selected folders. |
 | D-03 | **FLATTEN** copies every discovered file to the destination root; no destination folders created. | Folder phase skipped entirely in FLATTEN. |
-| D-04 | **Destination folder selection is a future enhancement.** MVP destination = destination account **root only**, stored as the destination account's **concrete root folder ID** (resolved server-side via `about.get` `rootFolderId`, never NULL/sentinel) in the destination-folder/parent columns — the future chosen folder will simply replace that value. | No destination-folder browser in MVP; workers compare concrete parent IDs, no NULL-root branching. |
+| D-04 | **Destination folder selection is a future enhancement.** MVP destination = destination account **root only**, stored as the destination account's **concrete root folder ID** (resolved server-side via `files.get("root")` — Drive v3 `about.get` no longer accepts a `rootFolderId` field selection, verified live 2026-12-29; never NULL/sentinel) in the destination-folder/parent columns — the future chosen folder will simply replace that value. | No destination-folder browser in MVP; workers compare concrete parent IDs, no NULL-root branching. |
 | D-05 | **Google Photos transfer is a future enhancement**, not MVP. | MVP = Google Drive files/folders only. |
-| D-06 | Restricted scopes handled in two tracks: **(1) now** — Google Cloud project in *Testing* mode with test users, **initial** scope sets by connect intent (source intent `drive.readonly`; destination intent `drive.file` **candidate only — NOT finalized until the Phase-0 spike passes, fallback full `drive`**); **(2) later** — publish + Google verification + security assessment before any public launch. Scopes attach to the OAuth authorization itself: **effective permission = scopes actually granted** (union after any upgrade); app source/destination labels are policy checks, not token sandboxing (FR2 §3.2). | Multi-day token expiry/reconnect must be handled gracefully from day one. |
+| D-06 | Restricted scopes handled in two tracks: **(1) now** — Google Cloud project in *Testing* mode with test users; **both connect intents request the full `drive` scope** (amended 2026-12-29 from live verification: `about.get` silently omits `storageQuota` and rejects other fields for `drive.readonly`/`drive.file`-only tokens, so the spike-gated split-scope design is superseded — see FR2 §3.2 and Appendix A); **(2) later** — publish + Google verification + security assessment before any public launch. Scopes attach to the OAuth authorization itself: **effective permission = scopes actually granted** (union after any upgrade); app source/destination labels are policy checks, not token sandboxing (FR2 §3.2). | Multi-day token expiry/reconnect must be handled gracefully from day one. |
 | D-07 | Google OAuth tokens are **never sent to the client** and never logged. Encrypted at rest, AES-256-GCM with AAD bound to the account. Handwritten note B-FR1 ("send access token to client") is **superseded**. | Frontend only ever holds the DriveShift app session cookie. |
 | D-08 | Defaults assumed (object in review): max retries **5, configurable**; browsing *into* folders always allowed (checkbox = selection, preview ≠ selection); shortcuts/Shared Drives/permission-transfer **deferred** in MVP (shortcuts recorded + reported, not silently copied). | Revisitable per-FR. |
 | D-09 | **All API endpoints are version-prefixed `/api/v1/`** — e.g. `/api/v1/auth/login`, `/api/v1/auth/logout`, `/api/v1/me`, and every future resource (`accounts`, `migrations`, …) continues under the same prefix. Breaking contract changes bump to `/api/v2/`; no unversioned API endpoints. (Only infra probes `/health/*` and `/metrics` live outside the prefix.) | Every FR's endpoint references use the `/api/v1/` prefix. |
@@ -349,8 +349,8 @@ Initial scope sets by connect intent (server-config, spike-gated — §3.2 gate)
 | Connect intent (app label) | Scopes initially requested | Effective permission at that point |
 |---|---|---|
 | Sign-in (FR1, identity only) | `openid email profile` | No Drive access (not a Drive connection) |
-| **Source intent** | `openid email profile` + `https://www.googleapis.com/auth/drive.readonly` | Read-only Drive access: browse/list/search/preview (FR4), preflight reads (FR9) |
-| **Destination intent** | `openid email profile` + **candidate** `https://www.googleapis.com/auth/drive.file` — **not finalized**; fallback `https://www.googleapis.com/auth/drive` | *If* `drive.file` proves sufficient: create/manage only files this app creates/copies (dest-root create/copy + verify, FR11–FR13); **not** unrestricted access to pre-existing destination files/folders |
+| **Source intent** | `openid email profile` + `https://www.googleapis.com/auth/drive` (full Drive scope — see gate resolution below) | Full Drive access; capability checks read it as both source- and destination-capable. Browse/list/search/preview (FR4), preflight reads (FR9), storage quota (FR3) |
+| **Destination intent** | `openid email profile` + `https://www.googleapis.com/auth/drive` (same full scope) | Full Drive access: create/copy/verify in destination root (FR11–FR13), destination-authenticated lookups. The original candidate `drive.file` was **not adopted** (gate resolution below) |
 
 **Destination-scope decision gate (Phase-0 spike — blocks finalizing this scope):**
 `drive.file` only covers files the app itself created/opened, so sufficiency
@@ -366,6 +366,19 @@ must be *proven*, including the cross-account copy under the chosen scope:
 
 Decision rule: MVP may adopt `drive.file` **only if S1–S3 pass**; otherwise the
 destination intent requests full `drive`. Scope sets live in server config
+
+> **Gate resolution (2026-12-29, live verification — supersedes the spike
+> plan above):** the spike was never run as a formality because production
+> behaviour proved decisive first: with `drive.readonly`+`drive.file` tokens,
+> `about.get` returns HTTP 200 with `storageQuota` **silently omitted**,
+> rejects `rootFolderId`/`quotaLimit` selections with 400
+> `invalidParameter`, and v3 quota fields are named
+> `limit`/`usage`/`usageInDrive`/`usageInTrash` (not the v2 `quota*` names).
+> Both intents therefore request the full `drive` scope (single-connect
+> model: one consent, account usable as both roles). The spike table above
+> is retained as the historical record of the gate. S4's warning still
+> stands for the future destination-folder feature under any narrower
+> scope.
 (`GOOGLE_SOURCE_SCOPES`, `GOOGLE_DESTINATION_SCOPES`) so the outcome is a config
 change, not a redesign. The same identity wanted in both roles (A→B today, B→A
 tomorrow) is a **scope upgrade** on the same row: reconnect with the other
@@ -633,7 +646,7 @@ room is plausibly free?" — the input to the basic-flow capacity check.
 |---|---|---|
 | "We get the storage of each drive account using `about.get`" | ✅ Kept, server-side via the Google Drive adapter, authenticated as that connected account (FR2 credential service). | Tokens never reach the browser (D-07); one adapter path serves API + worker. |
 | Flow step 3 "Check destination acc[t] capacity" as a hard gate before copying | **Advisory only** (A FR-10): preflight (FR9) *warns/compares* using FR3 data + manifest sizes, but quota can change between check and copy (other apps, shared pooled storage, Workspace policy) and Google may still reject a copy with quota errors mid-job. | A hard gate would give false certainty; mid-job quota failures are classified and reported per file in FR12/FR14 instead. |
-| Storage numbers used directly for arithmetic/display | Normalised + annotated: Google returns strings; `quotaLimit = "-1"`/absent means unlimited/unknown → `null + unlimited` flag, never `-1` bytes shown to users. | Avoids negative/overflow display bugs and false "over quota" alarms. |
+| Storage numbers used directly for arithmetic/display | Normalised + annotated: Google returns strings; `limit = "-1"`/absent means unlimited/unknown → `null + unlimited` flag, never `-1` bytes shown to users. | Avoids negative/overflow display bugs and false "over quota" alarms. |
 
 ## 3. How it is implemented
 
@@ -659,11 +672,11 @@ Google `about.get` → `storageQuota` (all values are **strings** in the API):
 
 | Google field | Normalised output | Rule |
 |---|---|---|
-| `quotaLimit` | `quotaBytesTotal` | `"-1"` or absent → `null` with `unlimited: true` (real/Google Workspace pooled quotas may not expose a usable limit) |
-| `quotaUsage` | `quotaBytesUsed` | Used across Drive + Trash + (for Google One/Workspace) other Google storage the API counts; treat as the headline "used" |
-| `quotaUsageInDrive` | `quotaBytesUsedInDrive` | Drive-only portion (excludes trash/other) |
-| `quotaUsageTrash` | `quotaBytesUsedTrash` | Trash portion — informational; emptying trash is *not* something DriveShift offers |
-| — (derived) | `quotaBytesFree` | `quotaLimit − quotaUsage` when limit known, else `null`; **clamp at 0** and flag `overQuota` if usage > limit (transient Google-side states happen) |
+| `limit` | `quotaBytesTotal` | `"-1"` or absent → `null` with `unlimited: true` (real/Google Workspace pooled quotas may not expose a usable limit). **v3 field names are `limit`/`usage`/… — the v2 `quotaLimit`/`quotaUsage` names never appear in v3 responses** (verified live 2026-12-29) |
+| `usage` | `quotaBytesUsed` | Used across Drive + Trash + (for Google One/Workspace) other Google storage the API counts; treat as the headline "used" |
+| `usageInDrive` | `quotaBytesUsedInDrive` | Drive-only portion (excludes trash/other) |
+| `usageInTrash` | `quotaBytesUsedTrash` | Trash portion — informational; emptying trash is *not* something DriveShift offers |
+| — (derived) | `quotaBytesFree` | `limit − usage` when limit known, else `null`; **clamp at 0** and flag `overQuota` if usage > limit (transient Google-side states happen) |
 | — (derived) | `retrievedAt` | Server time of the Google call — every consumer must treat the snapshot as *advisory and point-in-time* |
 
 Exact wire representation (string vs number for >2⁵³ safety in JS) is fixed in
@@ -690,19 +703,21 @@ depend on quota fields being present.)
 
 ### 3.4 Scope dependency (spike note)
 
-`about.get` needs a metadata-capable scope. Source-intent accounts
-(`drive.readonly`, FR2 §3.2) are expected to succeed. **Destination-intent
-accounts under candidate `drive.file` must be spike-tested for `about.get`**
-(alongside S1–S3): if Google denies storage quota under `drive.file`, the
-destination scope decision (FR2 gate) already falls back to full `drive`;
-until then, a denied storage call degrades to "storage unavailable for this
-account" (below), never a broken accounts page.
+`about.get` needs a metadata-capable scope. **Resolved by live verification
+(2026-12-29):** `storageQuota` data is returned only to full-`drive`-scope
+tokens — `drive.readonly`/`drive.file`-only tokens get HTTP 200 with the
+object silently omitted. Both connect intents therefore request the full
+`drive` scope (FR2 §3.2 gate resolution), so storage works for every
+connected account. The degraded path below still applies to any legacy
+narrowed grant (e.g. an account connected before the scope change and not
+yet reconnected): a denied/omitted storage call degrades to "storage
+unavailable for this account", never a broken accounts page.
 
 ## 4. Edge cases
 
 | # | Case | Handling |
 |---|---|---|
-| E1 | `quotaLimit` is `"-1"` or absent (unlimited/Google One/Workspace pooled) | `quotaBytesTotal: null, unlimited: true, quotaBytesFree: null`; UI shows usage only; preflight says capacity unknown, not "infinite space confirmed". |
+| E1 | `limit` is `"-1"` or absent (unlimited/Google One/Workspace pooled) | `quotaBytesTotal: null, unlimited: true, quotaBytesFree: null`; UI shows usage only; preflight says capacity unknown, not "infinite space confirmed". |
 | E2 | Usage > limit, or limit `0` transiently | Clamp free at `0`, set `overQuota`; preflight warns strongly; copying may still be attempted only per FR9 decision — FR3 itself never blocks. |
 | E3 | Workspace pooled storage / Shared Drives | `storageQuota` reflects the *user/My Drive* quota the API reports; Shared Drive quotas and org pooled limits are **not** represented — surfaced as a caveat in preflight text (FR9), not invented numbers. MVP does not migrate Shared Drives (D-08). |
 | E4 | Account `REAUTH_REQUIRED`/disconnected, token refresh fails | Return the standard account-unusable result (no quota numbers, no stale cache — there is none); UI prompts reconnect (FR2). |
@@ -717,7 +732,7 @@ account" (below), never a broken accounts page.
 - [ ] `GET /api/v1/accounts/{accountId}/storage` for an owned account returns
       total/used/in-drive/trash/free + `retrievedAt`, matching Google's
       `about.get` at call time; another user's account → `404`.
-- [ ] `quotaLimit = "-1"`/absent renders as unlimited-unknown (`null` total/free),
+- [ ] `limit = "-1"`/absent renders as unlimited-unknown (`null` total/free),
       never negative bytes; usage-over-limit clamps free to `0` with `overQuota`.
 - [ ] Expired access token → transparent refresh → success; dead refresh token
       → account marked `REAUTH_REQUIRED`, endpoint returns no fabricated numbers.
@@ -1287,7 +1302,8 @@ mid-scan and must never hold a huge Drive tree in memory.
 
 In one transaction when the worker first claims the migration (FR10). First the
 scanner resolves the **source root ID** (`source_root_id` value) once via
-`about.get` `rootFolderId` as the source account: **top-level items store that
+`files.get("root")` as the source account (Drive v3 `about.get` rejects the
+`rootFolderId` field selection — verified live 2026-12-29): **top-level items store that
 concrete ID in `source_parent_id` (never NULL)** — if Drive omits `parents` for
 a My Drive root child, it is normalised to the source root ID. Then:
 
@@ -1467,14 +1483,17 @@ emails are display/share strings only).
   FR2 connect (destination intent) instead of showing an empty dead end.
 - After a pick, the share-guidance panel (Scenario 3) shows the destination
   email verbatim for the user's manual share step (D-01). Sharing is *not*
-  performed by DriveShift in MVP (auto-share via `permissions.create` is a
-  future enhancement, FR2 §6).
+  performed by DriveShift by default — but the wizard offers an explicit
+  opt-in toggle ("Share selected items with the destination automatically",
+  FR9 §3.1 step 4) that performs the share via `permissions.create` as the
+  source account, after the user has been told exactly what will be shared.
 
 ### 3.2 Root semantics (concrete root IDs, never NULL)
 
 - **Resolved server-side:** at migration creation (FR9) the backend resolves
   the destination account's root folder ID (`destination_root_id` value) via
-  `about.get` `rootFolderId` and stores it in `migrations.destination_folder_id`.
+  `files.get("root")` (v3 `about.get` rejects `rootFolderId` selections —
+  verified live 2026-12-29) and stores it in `migrations.destination_folder_id`.
   The client never supplies it (absent/`null` in the request means "use root" —
   an instruction to the server, not a stored value). Symmetrically the scanner
   resolves the **source root ID** into top-level rows' `source_parent_id` (FR6).
@@ -1504,9 +1523,9 @@ emails are display/share strings only).
    "use root"); any client-supplied concrete folder ID → validation error
    ("destination folder selection is not available yet"). The server then
    resolves and stores the destination root ID (§3.2).
-5. Root resolution: `about.get` must yield `rootFolderId` for the destination
-   (and, at scan time, the source — FR6). If it cannot be resolved, creation/
-   scan fails as a retryable upstream error — there is **no NULL fallback**.
+5. Root resolution: `files.get("root")` must yield the root folder ID for the
+   destination (and, at scan time, the source — FR6). If it cannot be resolved,
+   creation/scan fails as a retryable upstream error — there is **no NULL fallback**.
 6. Destination **access to source roots** (the D-01 shares) is *not* part of
    account selection — it is verified per-root in FR9 preflight (destination
    `files.get` on each selected root) and reported root-by-root. Selecting an
@@ -1532,14 +1551,14 @@ there instead — no schema or sentinel change needed.
 | E5 | User shares source roots with the wrong email (typo, personal instead of destination) | Selection still succeeds; FR9 preflight destination-access check fails per root with the *expected* destination email shown — the fix is re-sharing, no migration is queued on a false premise. |
 | E6 | Destination storage full/unknown at pick time | Picker shows FR3 numbers/warning; selection is not blocked by FR7 — FR9 preflight gives the advisory fit verdict (FR3 §2). |
 | E7 | Only one connected account exists (the source) | Wizard offers FR2 destination-connect instead of a one-item picker (Scenario 2 makes the single account unpickable as destination). |
-| E8 | `about.get` returns no `rootFolderId` for source or destination | No NULL-root fallback: creation (destination) or scan initialisation (source) fails as a retryable upstream/`ACTION_REQUIRED` error naming root resolution — with concrete IDs everywhere, an unresolved root must be loud, never guessed. |
+| E8 | Root resolution (`files.get("root")`) returns no ID for source or destination | No NULL-root fallback: creation (destination) or scan initialisation (source) fails as a retryable upstream/`ACTION_REQUIRED` error naming root resolution — with concrete IDs everywhere, an unresolved root must be loud, never guessed. |
 
 ## 5. Acceptance criteria
 
 - [ ] Picker lists only the caller's `ACTIVE`, destination-capable accounts
       (with FR3 free space or an honest "unknown"), excluding the source identity.
 - [ ] Picking a destination and creating a migration stores the **concrete
-      destination root ID** (resolved server-side via `rootFolderId`) in
+      destination root ID** (resolved server-side via `files.get("root")`) in
       `destination_folder_id` and in top-level items' `destination_parent_id`
       (source root ID likewise in top-level `source_parent_id`) — no NULL-root
       storage anywhere; the adapter omits `parents` exactly when the expected
@@ -1757,7 +1776,8 @@ in `apiDesign.md`):
   "destinationFolderId": null, "folderStructure": "PRESERVE",
   "selectedItems": [ {"id": "drive-file-id", "type": "FILE"} ],
   "options": { "verifyChecksumsWhenAvailable": true,
-               "includeShortcuts": false, "sourceCleanup": "KEEP_SOURCE" } }
+               "includeShortcuts": false, "sourceCleanup": "KEEP_SOURCE",
+               "autoShareWithDestination": false } }
 ```
 
 Checks, in order — all failures create **nothing** (no migration, no
@@ -1768,7 +1788,8 @@ idempotency record, so a fixed retry with the same key can succeed):
    {FILE, FOLDER}; `destinationFolderId` absent/null only (FR7 rule 4);
    `includeShortcuts`, if sent, must be `false` in MVP (D-08);
    `sourceCleanup` ∈ {KEEP_SOURCE (default), TRASH_SOURCE} recorded as
-   *intent only* — execution still requires the separate FR15 approval.
+   *intent only* — execution still requires the separate FR15 approval;
+   `autoShareWithDestination` (default false, step 4 below).
 2. **Accounts:** source & destination exist for this user (`404` otherwise),
    `ACTIVE`, source passes `canSource`, destination passes `canDestination`,
    provider subjects differ (FR7 §3.3 rules 1–3).
@@ -1786,9 +1807,16 @@ idempotency record, so a fixed retry with the same key can succeed):
    (selected folder shares cover their subtree; loose files need their own
    access). Any inaccessible root → reject the whole request, naming each
    failing root and the destination email to share with (Scenario 2).
-5. **Root resolution:** resolve the destination root ID via `about.get`
-   `rootFolderId` as destination (FR7 §3.3 rule 5; failure → retryable error,
-   nothing created).
+   **Opt-in auto-share** (`options.autoShareWithDestination: true`): before
+   this check, grant the destination account `reader` access to each
+   **owned** root via `permissions.create` as the source account
+   (`sendNotification=false`; folder shares cover contents). Best-effort
+   per root — the destination fetch remains authoritative, so unowned
+   roots still fail with the same named detail. The permission persists
+   after creation until the user revokes it in Drive.
+5. **Root resolution:** resolve the destination root ID via
+   `files.get("root")` as destination (FR7 §3.3 rule 5; failure → retryable
+   error, nothing created).
 
 ### 3.2 Atomic creation transaction
 
@@ -2608,8 +2636,10 @@ An item is trash-eligible **iff all** hold — checked live at cleanup time,
 not trusted from scan-time metadata:
 
 - It is within an approved **selected root's** scope (the root itself, or a
-  descendant of a selected folder) — `STRUCTURAL` ancestors are **never**
-  eligible (they may contain unmigrated siblings);
+  descendant of a selected folder). **Structural ancestor folders** of
+  eligible items are also in scope as *shells* (added 2026-12-29): they may
+  be trashed only after the live emptiness check in §3.3 proves no
+  unmigrated siblings remain — a shell holding other content is kept;
 - `verification_status = VERIFIED` with a `destination_entry_id` (FR13);
 - Live source check (`files.get` as source): not already trashed, **`ownedByMe`**
   (or `capabilities.canTrash`/`canDelete` permits), and still the same item ID.
@@ -2626,19 +2656,28 @@ For each eligible item, deepest-first, as the **source** account:
 `files.update(trashing: trashed=true)` (trash, not delete — Drive retains it
 in the source trash, restorable by the user in Drive UI). Then confirm via the
 update response/`files.get` (`trashed=true`) before marking `COMPLETED`.
-**Folder rule:** a selected folder is trashed only when every non-skipped
-descendant in scope has been cleaned or was already ineligible-owned-by-others
-*and* is reported as remaining — if any descendant remains unverified or
-not-cleaned, the folder itself is `SKIPPED` (`FOLDER_NOT_EMPTY_AFTER_CLEANUP`)
-rather than cascading a trash over content DriveShift didn't verify. Failures
+**Folder rule:** a folder (selected or structural shell) is trashed only
+when every non-skipped descendant in scope has been cleaned or was already
+ineligible-owned-by-others *and* is reported as remaining — if any
+descendant remains unverified or not-cleaned, the folder itself is
+`SKIPPED` (`FOLDER_NOT_EMPTY_AFTER_CLEANUP`) rather than cascading a trash
+over content DriveShift didn't verify. **Live emptiness check (added
+2026-12-29):** immediately before trashing any folder, the worker lists its
+children in Drive (`trashed = false`): any remaining child — including
+files never selected for migration — keeps the folder (`SKIPPED` /
+`FOLDER_NOT_EMPTY_AFTER_CLEANUP`); a genuinely empty folder is trashed.
+Structural folders outside the approval scope are recorded
+`SKIPPED`/`STRUCTURAL` once scope work finishes. Failures
 (per-item FR14 classification) mark that item `FAILED` and continue with
 independents; the migration's final outcome stays as FR16 derived it, with
 cleanup results reported alongside.
 
 ### 3.4 Scope requirement (source write access)
 
-Trashing needs a write-capable source token — a source-intent connection
-holds only `drive.readonly` (FR2). So before execution the worker checks the
+Trashing needs a write-capable source token. Connections now request the
+full `drive` scope (FR2 amendment), so this normally passes; the gate
+remains for legacy narrowed grants (e.g. a `drive.readonly`-only connection
+made before the scope change). So before execution the worker checks the
 source account's **granted** scopes: lacking trash capability ⇒ cleanup parks
 in `ACTION_REQUIRED` ("reconnect source account with write access to enable
 cleanup") with **zero** trash calls made; the user either upgrades scopes
@@ -2757,7 +2796,12 @@ the FR10 worker observes flags **before each claim**.
 - **Resume** (`POST …/resume`, from `PAUSED`/`ACTION_REQUIRED`): clears the
   pause/blocker state back to a claimable status (`QUEUED`→worker picks current
   phase) and publishes a wakeup. Blocked-by-auth resumes only succeed once FR2
-  status is `ACTIVE` again.
+  status is `ACTIVE` again. **Seed-failure case (added 2026-12-29):** if the
+  scan failed during seeding (`SCAN`/`INCOMPLETE` with zero scan tasks),
+  resume resets `scan_status` to `PENDING` and status to `QUEUED` so seeding
+  actually re-runs — resuming into `SCANNING` wedged the job forever because
+  seeding only claims `QUEUED`+`PENDING`. (`INCOMPLETE` *with* tasks is
+  recovered via Retry, not re-seeding.)
 - **Cancel** (`POST …/cancel`, non-terminal only): sets `cancel_requested_at`.
   Workers stop claiming; an in-flight Google call is allowed to settle and its
   outcome persisted/reconciled (FR14 — cancel never manufactures an uncertain
@@ -2985,3 +3029,64 @@ outages that readiness would already report.
 ---
 
 *FR17 written — awaiting bulk review. All 17 FRs now drafted (FR1–FR10 finalized, FR11–FR17 awaiting review). Next after review: complete end-to-end flow, then `databaseDesign.md` and `apiDesign.md`.*
+
+---
+
+## Appendix A — Post-implementation amendments (2026-12-29)
+
+All 17 FRs are implemented. The following amendments record where live
+verification against real Google accounts (and the first real end-to-end
+runs) changed details from the FR texts above. Inline sections have been
+updated at the points of decision; this appendix is the single index.
+
+1. **Connect scopes: full `drive` for both intents (D-06, FR2 §3.2, FR3 §3.4).**
+   The spike-gated split (`drive.readonly` source / candidate `drive.file`
+   destination) is superseded. Verified live: `about.get` silently omits
+   `storageQuota` for readonly/file-only tokens. Config:
+   `GOOGLE_SOURCE_SCOPES`/`GOOGLE_DESTINATION_SCOPES` both default to
+   `openid,profile,email,https://www.googleapis.com/auth/drive`. Existing
+   accounts gain the scope on their next Connect consent (union in place).
+2. **Root folder resolution via `files.get("root")` (D-04, FR6 §3.2, FR7
+   §3.2/§3.3, FR9 §3.1).** Drive v3 `about.get` rejects the `rootFolderId`
+   field selection (400 `invalidParameter`, full-scope tokens included).
+   `Client.RootFolderID` resolves via the file resource; `About()` requests
+   only accepted selections (`user`, whole-object `storageQuota`).
+3. **Storage field names are v3 (`limit`/`usage`/`usageInDrive`/
+   `usageInTrash`) (FR3 §3.2).** The v2 `quota*` names never appear in v3
+   responses; the adapter struct now tags the v3 names.
+4. **Claim-query CTE discipline (FR10 processors).** Claim CTEs must select
+   `migration_id` and join the outer UPDATE on `claimed.migration_id` —
+   referencing the UPDATE target alias inside the FROM join is a Postgres
+   error (42P01). Found live in folder/file/verify/cleanup processors (the
+   scanner had the same bug class, fixed earlier).
+5. **Outbox `updated_at` (FR9/FR10, `database.md`).** Migration
+   `002_outbox_updated_at.sql` adds the column the publisher's
+   claim/stale-recovery SQL stamps.
+6. **Audit row ID is a UUID string (FR16).** `audit_logs.id` is `UUID`;
+   the API's audit-row DTO carries it as a string (was `int64`, which made
+   every audit read fail at scan time → 502).
+7. **Migration list summary enriched (FR16, `apiDesign.md`).**
+   `GET /migrations` items now include `sourceAccountId`,
+   `destinationAccountId`, `sourceEmail`, `destinationEmail`, `totalFiles`,
+   `totalFolders` (row-derived, like the other counts); account objects
+   include `createdAt`.
+8. **Resume re-seeds after seed failure (FR16 §3.3).** Resume on a
+   `SCAN`/`INCOMPLETE` migration with zero scan tasks resets
+   `scan_status='PENDING'`, status `QUEUED` (previously wedged in
+   `SCANNING` forever).
+9. **Opt-in auto-share (FR9 §3.1 step 4, new option
+   `autoShareWithDestination`).** When enabled, creation grants the
+   destination `reader` access to owned roots via `permissions.create`
+   before the D-01 access check (best-effort; the check stays
+   authoritative). Default off; wizard toggle on the Review step.
+10. **Cleanup folder shells + live emptiness check (FR15 §3.2/§3.3).**
+    Structural ancestor folders of eligible items enter the approval scope;
+    any folder is trashed only after a live Drive check confirms no
+    non-trashed children remain (unselected content keeps the folder,
+    `SKIPPED/FOLDER_NOT_EMPTY_AFTER_CLEANUP`).
+11. **Frontend liveness (not an FR change):** History list and migration
+    detail items/audit poll while non-terminal; root `/` redirects via
+    middleware (Next 16 `cacheComponents` prerender rules); dashboard
+    data loads in parallel instead of a sequential waterfall.
+
+*End of amendments.*
