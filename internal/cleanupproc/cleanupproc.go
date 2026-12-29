@@ -1,15 +1,18 @@
 // Package cleanupproc implements FR15 execution: after a recorded
 // TRASH_SOURCE approval, trash (never permanently delete) the approved
 // eligible set bottom-up as the source account. Eligibility is
-// re-validated live per item immediately before trashing; structural
-// ancestors and unverified items are never eligible, and a folder whose
-// descendants remain is kept whole rather than cascade-trashed.
+// re-validated live per item immediately before trashing; unverified
+// items are never eligible, and a folder is trashed only when a live
+// Drive check shows it has no remaining non-trashed children — so empty
+// structural shells/selected folders are removed too, while folders
+// still holding unselected content are kept whole.
 package cleanupproc
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -162,7 +165,8 @@ func (p *Processor) claimItem(ctx context.Context, migrationID string) (*claimed
 			  AND m.current_phase='SOURCE_CLEANUP' AND m.status='CLEANING_UP'
 			  AND m.paused_at IS NULL AND m.cancel_requested_at IS NULL
 			  AND mi.id::text = ANY (SELECT jsonb_array_elements_text(a.scope->'eligibleItemIds'))
-			  AND mi.verification_status='VERIFIED' AND mi.destination_entry_id IS NOT NULL
+			  AND ((mi.verification_status='VERIFIED' AND mi.destination_entry_id IS NOT NULL)
+			       OR (mi.selection_type='STRUCTURAL' AND mi.entry_type='FOLDER'))
 			  AND mi.cleanup_status IN ('NOT_STARTED','PENDING')
 			  AND (mi.next_retry_at IS NULL OR mi.next_retry_at <= now())
 			  AND (mi.locked_until IS NULL OR mi.locked_until < now())
@@ -343,6 +347,36 @@ func (p *Processor) executeItem(ctx context.Context, it *claimedItem, userID, so
 		return p.skip(ctx, it, "NOT_OWNED")
 	}
 
+	// Live emptiness check for folders: manifest descendants being done is
+	// not enough — the folder may still contain files that were never
+	// selected (unselected siblings, or a structural ancestor's other
+	// content), and trashing the folder would trash those too. Only an
+	// actually-empty folder (no non-trashed children) is trashed.
+	if it.EntryType == "FOLDER" {
+		escaped := strings.ReplaceAll(it.SourceEntryID, "'", "\\'")
+		kids, _, lerr := p.Google.ListFiles(ctx, tok, "'"+escaped+"' in parents and trashed = false", 1, "", "name")
+		if lerr != nil {
+			switch classify.Classify(lerr) {
+			case classify.AuthExpired:
+				return p.retry(ctx, it, "ACCOUNT_REAUTH_REQUIRED", "Source token rejected; cleanup will retry after reconnect.", false, classify.Backoff(it.AttemptCount+1, classify.RetryAfterOf(lerr)).Seconds())
+			case classify.Permission, classify.InvalidRequest:
+				return p.fail(ctx, it, classify.Classify(lerr).String(), "Could not verify the folder is empty before trashing.")
+			default:
+				code := "UPSTREAM_UNAVAILABLE"
+				if classify.Classify(lerr) == classify.RateLimit {
+					code = "RATE_LIMITED"
+				}
+				if it.AttemptCount+1 >= it.MaxAttempts {
+					return p.fail(ctx, it, code, "Folder emptiness check exhausted retries.")
+				}
+				return p.retry(ctx, it, code, "Transient error checking folder contents; will retry.", true, classify.Backoff(it.AttemptCount+1, classify.RetryAfterOf(lerr)).Seconds())
+			}
+		}
+		if len(kids) > 0 {
+			return p.skip(ctx, it, "FOLDER_NOT_EMPTY_AFTER_CLEANUP")
+		}
+	}
+
 	trashed, terr := p.Google.TrashFile(ctx, tok, it.SourceEntryID)
 	if terr != nil {
 		// Trash is idempotent (E7): a landed trash reads back as success.
@@ -432,13 +466,6 @@ func (p *Processor) coordinateOne(ctx context.Context, migID string) (bool, erro
 	if pausedAt != nil || cancelAt != nil || status != "CLEANING_UP" || phase != "SOURCE_CLEANUP" {
 		return false, nil
 	}
-	// Structural ancestors are never eligible — record the reason so
-	// reports show SKIPPED/STRUCTURAL instead of eternal NOT_STARTED.
-	if _, err := tx.Exec(ctx, `
-		UPDATE migration_items SET cleanup_status='SKIPPED', cleanup_skip_reason='STRUCTURAL', updated_at=now()
-		WHERE migration_id=$1 AND selection_type='STRUCTURAL' AND cleanup_status='NOT_STARTED'`, migID); err != nil {
-		return false, err
-	}
 	var active int
 	err = tx.QueryRow(ctx, `
 		SELECT count(*) FROM migration_items mi
@@ -451,6 +478,15 @@ func (p *Processor) coordinateOne(ctx context.Context, migID string) (bool, erro
 	}
 	if active > 0 {
 		return false, nil
+	}
+	// Scope work is done. Structural ancestors that never entered the
+	// approval scope (no eligible descendants) are recorded SKIPPED/
+	// STRUCTURAL so reports don't show eternal NOT_STARTED. Scope-member
+	// shells are already terminal here (active counted them above).
+	if _, err := tx.Exec(ctx, `
+		UPDATE migration_items SET cleanup_status='SKIPPED', cleanup_skip_reason='STRUCTURAL', updated_at=now()
+		WHERE migration_id=$1 AND selection_type='STRUCTURAL' AND cleanup_status='NOT_STARTED'`, migID); err != nil {
+		return false, err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE migrations SET current_phase='FINALIZE', status='IN_PROGRESS', updated_at=now()

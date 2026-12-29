@@ -338,6 +338,22 @@ func (f *fakeGoogle) list(r *http.Request) *http.Response {
 		}
 		// plain folder-level fail (any page) via listFailCode keyed folder|
 		items = f.children[folderKey]
+		// Overlay live trashed state from the files map (children hold
+		// copies) and honour `trashed = false` like real Drive.
+		for i := range items {
+			if ff := f.files[items[i].ID]; ff != nil {
+				items[i].Trashed = ff.Trashed
+			}
+		}
+		if strings.Contains(rawQ, "trashed = false") {
+			filtered := make([]googledrive.File, 0, len(items))
+			for _, it := range items {
+				if !it.Trashed {
+					filtered = append(filtered, it)
+				}
+			}
+			items = filtered
+		}
 	}
 	if f.listFail[key] > 0 {
 		f.listFail[key]--
@@ -398,6 +414,18 @@ func (f *fakeGoogle) fileOp(r *http.Request) *http.Response {
 			}
 		}
 		return jsonResp(200, map[string]any{"id": "perm-1", "role": role, "emailAddress": email})
+	}
+	if r.Method == http.MethodPatch {
+		// TrashFile: PATCH {"trashed":true} marks the file trashed.
+		raw, _ := io.ReadAll(r.Body)
+		fl, ok := f.files[id]
+		if !ok || fl == nil {
+			return jsonResp(404, map[string]any{"error": map[string]any{"code": 404}})
+		}
+		if strings.Contains(string(raw), `"trashed":true`) {
+			fl.Trashed = true
+		}
+		return jsonResp(200, fl)
 	}
 	if r.URL.Query().Get("alt") == "media" {
 		f.mediaCalls++

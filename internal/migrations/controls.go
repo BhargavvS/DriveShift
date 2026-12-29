@@ -291,6 +291,24 @@ func computeScope(items []scopeItem) (roots, eligible, notVerified []string) {
 		}
 		queue = append(queue, children[id]...)
 	}
+	// Structural ancestor folders of eligible items join the scope as
+	// shells: after their verified contents are trashed they are empty and
+	// cleanup may trash the folder itself — but only after a live Drive
+	// check confirms no (unselected) children remain (cleanupproc).
+	seenEligible := map[string]bool{}
+	for _, id := range eligible {
+		seenEligible[id] = true
+	}
+	for _, id := range eligible {
+		for parent := byID[id].ParentItemID; parent != nil; {
+			p := byID[*parent]
+			if p.SelectionType == "STRUCTURAL" && p.EntryType == "FOLDER" && !seenEligible[p.ID] {
+				seenEligible[p.ID] = true
+				eligible = append(eligible, p.ID)
+			}
+			parent = p.ParentItemID
+		}
+	}
 	return roots, eligible, notVerified
 }
 

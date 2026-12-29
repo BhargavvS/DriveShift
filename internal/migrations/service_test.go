@@ -311,3 +311,29 @@ func TestFailureErrorAndParseHelpers(t *testing.T) {
 	var nilFailure *Failure
 	_ = nilFailure
 }
+
+func TestComputeScopeIncludesStructuralAncestorsAsShells(t *testing.T) {
+	strp := func(s string) *string { return &s }
+	dst := strp("dst-file")
+	items := []scopeItem{
+		{ID: "a", SelectionType: "STRUCTURAL", EntryType: "FOLDER"},
+		{ID: "b", ParentItemID: strp("a"), SelectionType: "STRUCTURAL", EntryType: "FOLDER"},
+		{ID: "f", ParentItemID: strp("b"), SelectionType: "SELECTED", EntryType: "FILE", VerificationStatus: "VERIFIED", DestinationEntryID: dst},
+		{ID: "orphan", SelectionType: "STRUCTURAL", EntryType: "FOLDER"},
+	}
+	_, eligible, _ := computeScope(items)
+	set := map[string]bool{}
+	for _, id := range eligible {
+		set[id] = true
+	}
+	// Verified file plus its structural ancestor shells (a, b) are eligible;
+	// an unrelated structural folder is not.
+	for _, want := range []string{"f", "a", "b"} {
+		if !set[want] {
+			t.Fatalf("eligible = %v, missing %q", eligible, want)
+		}
+	}
+	if set["orphan"] {
+		t.Fatalf("eligible = %v, orphan structural must be excluded", eligible)
+	}
+}
