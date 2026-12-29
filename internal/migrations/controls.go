@@ -194,7 +194,32 @@ func (s *Service) Resume(ctx context.Context, userID, migID string) (*ControlRes
 		}
 	}
 	newStatus := statusForPhase(m.Phase, m.ScanStatus)
-	if _, err := tx.Exec(ctx, `
+	// Seed-failure recovery: a scan that failed during seeding (e.g. root
+	// resolution) sits at SCAN/INCOMPLETE with zero scan tasks. Resuming it
+	// into SCANNING wedges it forever — seedOne only claims QUEUED+PENDING.
+	// When no tasks exist there is nothing to duplicate, so reset the scan
+	// to its initial QUEUED/PENDING state and let seeding run again.
+	// (INCOMPLETE with tasks means discovery ran and some tasks failed;
+	// that path is recovered via Retry, not re-seeding.)
+	scanReset := false
+	if m.Phase == "SCAN" && m.ScanStatus == "INCOMPLETE" {
+		var tasks int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM migration_scan_tasks WHERE migration_id=$1`, migID).Scan(&tasks); err != nil {
+			return nil, retryableFailure()
+		}
+		if tasks == 0 {
+			scanReset = true
+			newStatus = "QUEUED"
+		}
+	}
+	if scanReset {
+		if _, err := tx.Exec(ctx, `
+			UPDATE migrations SET status=$2, scan_status='PENDING', paused_at=NULL,
+				last_error_code=NULL, last_error_message=NULL, updated_at=now()
+			WHERE id=$1`, migID, newStatus); err != nil {
+			return nil, retryableFailure()
+		}
+	} else if _, err := tx.Exec(ctx, `
 		UPDATE migrations SET status=$2, paused_at=NULL, updated_at=now() WHERE id=$1`, migID, newStatus); err != nil {
 		return nil, retryableFailure()
 	}
