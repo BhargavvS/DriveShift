@@ -62,6 +62,9 @@ type fakeGoogle struct {
 	refreshCalls       int
 	revokeCalls        int
 	exportCalls        int
+	shareCalls         int
+	lastShareEmail     string
+	lastShareRole      string
 	mediaCalls         int
 	lastExportMime     string
 	lastRange          string
@@ -374,6 +377,27 @@ func (f *fakeGoogle) fileOp(r *http.Request) *http.Response {
 			return bytesResp(f.exportStatus, []byte("export failed"), "")
 		}
 		return bytesResp(200, f.exportBody, f.lastExportMime)
+	}
+	if r.Method == http.MethodPost && strings.HasSuffix(rest, "/permissions") {
+		// Auto-share (FR9 D-01 opt-in): grant the named email access, which
+		// clears any deniedByTok entry for that email's token on this file.
+		permID, _ := url.PathUnescape(strings.TrimSuffix(rest, "/permissions"))
+		var body map[string]any
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		email, _ := body["emailAddress"].(string)
+		role, _ := body["role"].(string)
+		f.shareCalls++
+		f.lastShareEmail = email
+		f.lastShareRole = role
+		for key := range f.deniedByTok {
+			if i := strings.LastIndex(key, "|"); i > 0 && key[i+1:] == permID {
+				if u, ok := f.tokenUser[key[:i]]; ok && u.Email == email {
+					delete(f.deniedByTok, key)
+				}
+			}
+		}
+		return jsonResp(200, map[string]any{"id": "perm-1", "role": role, "emailAddress": email})
 	}
 	if r.URL.Query().Get("alt") == "media" {
 		f.mediaCalls++

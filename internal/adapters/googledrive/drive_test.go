@@ -47,6 +47,38 @@ func TestListFilesQueryParamsAndParsing(t *testing.T) {
 	}
 }
 
+func TestShareFilePostsReaderPermission(t *testing.T) {
+	var gotMethod, gotPath, gotAuth, gotNotif, gotBody string
+	c := fakeClient(func(r *http.Request) (*http.Response, error) {
+		gotMethod, gotPath, gotAuth = r.Method, r.URL.EscapedPath(), r.Header.Get("Authorization")
+		gotNotif = r.URL.Query().Get("sendNotification")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		return respJSON(200, `{"id":"perm1","role":"reader","emailAddress":"dst@example.com"}`), nil
+	})
+	if err := c.ShareFile(context.Background(), "tok1", "file/1", "dst@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/drive/v3/files/file%2F1/permissions" {
+		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer tok1" || gotNotif != "false" {
+		t.Fatalf("auth=%q sendNotification=%q", gotAuth, gotNotif)
+	}
+	for _, want := range []string{`"role":"reader"`, `"type":"user"`, `"emailAddress":"dst@example.com"`} {
+		if !strings.Contains(gotBody, want) {
+			t.Fatalf("body %q missing %s", gotBody, want)
+		}
+	}
+	// Non-2xx surfaces as HTTPError with the status for caller classification.
+	bad := fakeClient(func(r *http.Request) (*http.Response, error) { return respJSON(403, `{"error":"denied"}`), nil })
+	err := bad.ShareFile(context.Background(), "t", "f", "d@e.c")
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Status != 403 {
+		t.Fatalf("share 403 err = %v", err)
+	}
+}
+
 func TestListFilesErrors(t *testing.T) {
 	for _, status := range []int{400, 401, 403, 404, 500} {
 		c := fakeClient(func(r *http.Request) (*http.Response, error) { return respJSON(status, `{"error":1}`), nil })

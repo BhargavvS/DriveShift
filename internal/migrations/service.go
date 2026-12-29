@@ -78,6 +78,10 @@ type Options struct {
 	VerifyChecksumsWhenAvailable *bool  `json:"verifyChecksumsWhenAvailable"`
 	IncludeShortcuts             *bool  `json:"includeShortcuts"`
 	SourceCleanup                string `json:"sourceCleanup"`
+	// AutoShareWithDestination opts into granting the destination account
+	// reader access to owned roots during preflight (D-01 shares) instead
+	// of failing with "not shared ... share it and retry".
+	AutoShareWithDestination *bool `json:"autoShareWithDestination"`
 }
 
 type CreateRequest struct {
@@ -116,6 +120,7 @@ type appliedOptions struct {
 	VerifyChecksumsWhenAvailable bool   `json:"verifyChecksumsWhenAvailable"`
 	IncludeShortcuts             bool   `json:"includeShortcuts"`
 	SourceCleanup                string `json:"sourceCleanup"`
+	AutoShareWithDestination     bool   `json:"autoShareWithDestination"`
 }
 
 func applyOptions(o *Options) appliedOptions {
@@ -128,6 +133,9 @@ func applyOptions(o *Options) appliedOptions {
 	}
 	if o.SourceCleanup != "" {
 		a.SourceCleanup = o.SourceCleanup
+	}
+	if o.AutoShareWithDestination != nil {
+		a.AutoShareWithDestination = *o.AutoShareWithDestination
 	}
 	return a
 }
@@ -409,6 +417,22 @@ func (s *Service) Create(ctx context.Context, userID, idempotencyKey string, req
 		}
 		destRoots = append(destRoots, roots[i])
 		destIndex = append(destIndex, i)
+	}
+	// Opt-in auto-share: grant the destination reader access to owned roots
+	// first (folder shares cover contents), then let the authoritative
+	// destination fetch below decide. Best-effort per root: items the
+	// source does not own cannot be re-shared and still fail the check with
+	// the usual "not shared" detail.
+	if opts.AutoShareWithDestination && len(destRoots) > 0 {
+		shareTok, ferr := s.tokenFor(ctx, userID, req.SourceAccountID, "sourceAccountId")
+		if ferr != nil {
+			return nil, ferr
+		}
+		for _, i := range destIndex {
+			if f := srcResults[i].File; f != nil && f.OwnedByMe {
+				_ = s.Google.ShareFile(ctx, shareTok, roots[i].ID, dst.Email)
+			}
+		}
 	}
 	dstTok, ferr := s.tokenFor(ctx, userID, req.DestinationAccountID, "destinationAccountId")
 	if ferr != nil {

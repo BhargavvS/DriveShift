@@ -84,6 +84,7 @@ export default function MigratePage() {
   const [mode, setMode] = useState<"PRESERVE" | "FLATTEN">("PRESERVE");
   const [cleanup, setCleanup] = useState<"KEEP_SOURCE" | "TRASH_SOURCE">("KEEP_SOURCE");
   const [verifyChecksums, setVerifyChecksums] = useState(true);
+  const [autoShare, setAutoShare] = useState(false);
 
   const [path, setPath] = useState<Crumb[]>([ROOT_CRUMB]);
   const [items, setItems] = useState<DriveItem[]>([]);
@@ -317,6 +318,7 @@ export default function MigratePage() {
       m: mode,
       c: cleanup,
       v: verifyChecksums,
+      a: autoShare,
       items: explicitRoots.map((i) => i.id).sort(),
     });
     if (fingerprint !== idempotencyFingerprint.current || !idempotencyKey.current) {
@@ -342,6 +344,7 @@ export default function MigratePage() {
               verifyChecksumsWhenAvailable: verifyChecksums,
               includeShortcuts: false,
               sourceCleanup: cleanup,
+              autoShareWithDestination: autoShare,
             },
           }),
         },
@@ -810,6 +813,19 @@ export default function MigratePage() {
                     </span>
                   </Label>
                   <Switch id="verify-switch" checked={verifyChecksums} onCheckedChange={setVerifyChecksums} />
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="autoshare-switch" className="flex flex-col gap-1">
+                    <span>Share selected items with the destination automatically</span>
+                    <span className="text-xs font-normal text-muted-foreground">
+                      Google copies as the destination account, so it needs read
+                      access. When on, DriveShift shares your selected folders
+                      and files with {destination?.email ?? "the destination"}
+                      as Viewer before starting. Leave off to share manually in
+                      Google Drive instead.
+                    </span>
+                  </Label>
+                  <Switch id="autoshare-switch" checked={autoShare} onCheckedChange={setAutoShare} />
                 </div>
                 <div className="flex flex-col gap-2">
                   <Label>After verification</Label>

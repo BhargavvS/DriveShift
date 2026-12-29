@@ -62,7 +62,7 @@ const fileFields = "id,name,mimeType,size,modifiedTime,parents,thumbnailLink,web
 
 // scanFields is the manifest field mask for the FR6 scanner (incl.
 // md5Checksum/size for FR9 estimates and FR13 verification).
-const scanFields = "id,name,mimeType,size,md5Checksum,modifiedTime,parents,webViewLink,trashed,shortcutDetails(targetId,targetMimeType)"
+const scanFields = "id,name,mimeType,size,md5Checksum,modifiedTime,parents,webViewLink,trashed,ownedByMe,shortcutDetails(targetId,targetMimeType)"
 
 // GetScanFile fetches one file's metadata with the scanner field mask.
 func (c *Client) GetScanFile(ctx context.Context, accessToken, fileID string) (*File, error) {
@@ -352,6 +352,36 @@ func (c *Client) CopyFile(ctx context.Context, accessToken, sourceID, name strin
 	hc := *c.HTTP
 	hc.Timeout = 11 * time.Minute
 	return c.postJSON(ctx, &hc, u, accessToken, body)
+}
+
+// ShareFile grants emailAddress reader access to one file as the caller
+// (FR9 D-01 opt-in auto-share): the destination-authenticated copy can only
+// read source items that are shared with the destination account, and only
+// the owner can grant that. Sharing a folder covers its contents. The
+// caller treats failures as best-effort — the authoritative destination
+// access check that follows decides acceptance.
+func (c *Client) ShareFile(ctx context.Context, accessToken, fileID, emailAddress string) error {
+	u := "https://www.googleapis.com/drive/v3/files/" + url.PathEscape(fileID) + "/permissions?sendNotification=false&fields=id,role,emailAddress"
+	raw := []byte(`{"role":"reader","type":"user","emailAddress":` + strconv.Quote(emailAddress) + `}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		c.record("share", 0, "", time.Since(start))
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	c.record("share", resp.StatusCode, string(body), time.Since(start))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return &HTTPError{Status: resp.StatusCode, Body: redact.Truncate(string(body), 300), RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+	}
+	return nil
 }
 
 // TrashFile trashes (never permanently deletes) one file as the caller
