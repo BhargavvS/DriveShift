@@ -168,22 +168,8 @@ export default function DashboardPage() {
         ))}
       </div>
 
-      {activeMigration ? (
+      {activeMigration && (
         <MigrationHero migration={activeMigration} initialDetail={activeDetail} />
-      ) : (
-        <Card className="glass">
-          <CardContent className="flex flex-col items-center gap-3 py-10 text-center">
-            <p className="text-sm font-medium">No migration running</p>
-            <p className="max-w-sm text-sm text-muted-foreground">
-              Start one from Migrate — it keeps running server-side even if you
-              close this tab.
-            </p>
-            <Button render={<Link href="/migrate" />}>
-              <PlusIcon data-icon="inline-start" />
-              New migration
-            </Button>
-          </CardContent>
-        </Card>
       )}
 
       <div className="grid items-start gap-4 xl:grid-cols-5">
