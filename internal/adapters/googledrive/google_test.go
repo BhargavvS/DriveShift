@@ -292,19 +292,38 @@ func TestUserInfoSubRequired(t *testing.T) {
 	}
 }
 
-func TestAboutParsesRootAndQuota(t *testing.T) {
+func TestAboutParsesUserAndQuota(t *testing.T) {
 	c := fakeClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.Contains(r.URL.Query().Get("fields"), "rootFolderId") {
-			t.Fatalf("fields = %q", r.URL.Query().Get("fields"))
+		fields := r.URL.Query().Get("fields")
+		// Drive v3 rejects rootFolderId / storageQuota subfield selections
+		// (400 invalidParameter, verified live) — About must not ask for them.
+		if strings.Contains(fields, "rootFolderId") || strings.Contains(fields, "storageQuota(") {
+			t.Fatalf("fields = %q must not select rejected fields", fields)
 		}
-		return respJSON(200, `{"rootFolderId":"ROOT1","user":{"displayName":"A","emailAddress":"a@b.c"},"storageQuota":{"quotaLimit":"15","quotaUsage":"5","quotaUsageInDrive":"4","quotaUsageTrash":"1"}}`), nil
+		if !strings.Contains(fields, "user") || !strings.Contains(fields, "storageQuota") {
+			t.Fatalf("fields = %q", fields)
+		}
+		return respJSON(200, `{"user":{"displayName":"A","emailAddress":"a@b.c"},"storageQuota":{"limit":"15","usage":"5","usageInDrive":"4","usageInTrash":"1"}}`), nil
 	})
 	ab, err := c.About(context.Background(), "at")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ab.RootFolderID != "ROOT1" || ab.User.Email != "a@b.c" || ab.StorageQuota.Limit != "15" {
+	if ab.User.Email != "a@b.c" || ab.StorageQuota.Limit != "15" || ab.StorageQuota.Usage != "5" {
 		t.Fatalf("about = %+v", ab)
+	}
+}
+
+func TestRootFolderIDViaFilesGetRoot(t *testing.T) {
+	c := fakeClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/drive/v3/files/root" {
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+		return respJSON(200, `{"id":"ROOT1","name":"My Drive","mimeType":"application/vnd.google-apps.folder","ownedByMe":true}`), nil
+	})
+	id, err := c.RootFolderID(context.Background(), "at")
+	if err != nil || id != "ROOT1" {
+		t.Fatalf("root = %q err=%v", id, err)
 	}
 }
 
@@ -315,7 +334,7 @@ func TestGetStorageQuotaRetriesTransientOnly(t *testing.T) {
 		if n.Add(1) == 1 {
 			return respJSON(500, "{}"), nil
 		}
-		return respJSON(200, `{"storageQuota":{"quotaLimit":"-1","quotaUsage":"10"}}`), nil
+		return respJSON(200, `{"storageQuota":{"limit":"-1","usage":"10"}}`), nil
 	})
 	q, err := flaky.GetStorageQuota(context.Background(), "at")
 	if err != nil || q.Limit != "-1" || q.Usage != "10" {

@@ -320,6 +320,18 @@ func (c *Client) postJSON(ctx context.Context, hc *http.Client, u, accessToken s
 	return &f, nil
 }
 
+// RootFolderID resolves the caller's My Drive root folder ID via
+// files.get("root"). Drive v3 about.get no longer accepts rootFolderId as a
+// field selection (400 invalidParameter, verified live 2026-12-29), so
+// root resolution goes through the file resource instead.
+func (c *Client) RootFolderID(ctx context.Context, accessToken string) (string, error) {
+	f, err := c.GetScanFile(ctx, accessToken, "root")
+	if err != nil {
+		return "", err
+	}
+	return f.ID, nil
+}
+
 // CreateFolder creates one destination folder (FR11 §3.2). parentID nil
 // omits parents entirely — the FR7 destination-root convention (omitting
 // parents iff the expected parent is the destination root ID).

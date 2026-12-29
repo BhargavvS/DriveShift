@@ -455,14 +455,15 @@ func (s *Service) Create(ctx context.Context, userID, idempotencyKey string, req
 		return nil, fail(KindUnprocessable, unshared...)
 	}
 
-	// Step 5: resolve the concrete destination root ID (never NULL, FR7).
-	about, err := s.Google.About(ctx, dstTok)
-	if err != nil || about.RootFolderID == "" {
+	// Step 5: resolve the concrete destination root ID (never NULL, FR7)
+	// via files.get("root") — v3 about.get rejects rootFolderId selections.
+	destRootID, err := s.Google.RootFolderID(ctx, dstTok)
+	if err != nil || destRootID == "" {
 		return nil, retryableFailure()
 	}
 
 	fp := fingerprint(req, roots, opts)
-	return s.createTx(ctx, userID, idempotencyKey, fp, req, opts, roots, srcResults, about.RootFolderID)
+	return s.createTx(ctx, userID, idempotencyKey, fp, req, opts, roots, srcResults, destRootID)
 }
 
 // tokenFor ensures an account token, mapping a dead refresh to a 422

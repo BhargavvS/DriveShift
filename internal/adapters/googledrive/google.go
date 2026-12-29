@@ -229,26 +229,32 @@ func (c *Client) UserInfo(ctx context.Context, accessToken string) (*UserInfo, e
 	return &ui, nil
 }
 
-// StorageQuota is Google's storageQuota object (all values are strings;
-// quotaLimit "-1" or absent means unlimited/unknown — see FR3 §3.2).
+// StorageQuota is Google's v3 storageQuota object. NOTE: v3 field names are
+// limit/usage/usageInDrive/usageInTrash (the quotaLimit/quotaUsage names are
+// v2 and never appear in v3 responses — verified live 2026-12-29). All
+// values are strings; limit "-1" or absent means unlimited/unknown (FR3 §3.2).
 type StorageQuota struct {
-	Limit        string `json:"quotaLimit"`
-	Usage        string `json:"quotaUsage"`
-	UsageInDrive string `json:"quotaUsageInDrive"`
-	UsageTrash   string `json:"quotaUsageTrash"`
+	Limit        string `json:"limit"`
+	Usage        string `json:"usage"`
+	UsageInDrive string `json:"usageInDrive"`
+	UsageTrash   string `json:"usageInTrash"`
 }
 
 type About struct {
-	RootFolderID string `json:"rootFolderId"`
-	User         struct {
+	User struct {
 		DisplayName string `json:"displayName"`
 		Email       string `json:"emailAddress"`
 	} `json:"user"`
 	StorageQuota StorageQuota `json:"storageQuota"`
 }
 
+// About fetches the about resource restricted to field selections Drive v3
+// actually accepts today (verified live 2026-12-29): rootFolderId and
+// storageQuota subfield selections are rejected with 400 invalidParameter,
+// while whole-object storageQuota works. For the root folder ID use
+// RootFolderID (files.get "root").
 func (c *Client) About(ctx context.Context, accessToken string) (*About, error) {
-	u := "https://www.googleapis.com/drive/v3/about?fields=rootFolderId,user(displayName,emailAddress),storageQuota(quotaLimit,quotaUsage,quotaUsageInDrive,quotaUsageTrash)"
+	u := "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress),storageQuota"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err

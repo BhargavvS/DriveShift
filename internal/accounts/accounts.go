@@ -296,7 +296,7 @@ func (s *Service) Validate(ctx context.Context, userID, accountID string) (*Acco
 	if err != nil {
 		return s.Get(ctx, userID, accountID)
 	}
-	if _, err := s.Google.About(ctx, tok); err != nil {
+	if _, err := s.Google.RootFolderID(ctx, tok); err != nil {
 		_ = s.markReauth(ctx, accountID)
 		return s.Get(ctx, userID, accountID)
 	}

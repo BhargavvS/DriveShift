@@ -373,7 +373,7 @@ func (s *Service) Items(ctx context.Context, userID, migID string, f ItemFilter)
 // --- audit --------------------------------------------------------------------
 
 type AuditRow struct {
-	ID        int64           `json:"id"`
+	ID        string          `json:"id"`
 	Actor     string          `json:"actor"`
 	Action    string          `json:"action"`
 	Details   json.RawMessage `json:"details"`
@@ -398,7 +398,7 @@ func (s *Service) Audit(ctx context.Context, userID, migID, actionPrefix string,
 		return nil, 0, retryableFailure()
 	}
 	q := `
-		SELECT id, actor, action, details, created_at FROM audit_logs WHERE ` + where + `
+		SELECT id::text, actor, action, details, created_at FROM audit_logs WHERE ` + where + `
 		ORDER BY created_at DESC, id DESC
 		LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 	args = append(args, pageSize, (page-1)*pageSize)

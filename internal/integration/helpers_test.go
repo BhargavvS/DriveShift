@@ -222,7 +222,7 @@ func (f *fakeGoogle) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func quotaMap(q googledrive.StorageQuota) map[string]any {
-	return map[string]any{"quotaLimit": q.Limit, "quotaUsage": q.Usage, "quotaUsageInDrive": q.UsageInDrive, "quotaUsageTrash": q.UsageTrash}
+	return map[string]any{"limit": q.Limit, "usage": q.Usage, "usageInDrive": q.UsageInDrive, "usageInTrash": q.UsageTrash}
 }
 
 func (f *fakeGoogle) quotaFor(tok string) googledrive.StorageQuota {
@@ -429,6 +429,20 @@ func (f *fakeGoogle) fileOp(r *http.Request) *http.Response {
 		return bytesResp(200, body, ct)
 	}
 	// metadata
+	if id == "root" {
+		// files.get("root") alias (real Drive v3 behaviour): the caller's
+		// My Drive root folder, whose ID the fake exposes as aboutRootID.
+		// aboutStatusByTok injection applies here too (Validate's liveness
+		// check now resolves the root folder instead of calling about.get).
+		if st, ok := f.aboutStatusByTok[tok]; ok {
+			return jsonResp(st, map[string]any{"error": "about"})
+		}
+		return jsonResp(200, map[string]any{
+			"id": f.aboutRootID, "name": "My Drive",
+			"mimeType": "application/vnd.google-apps.folder",
+			"ownedByMe": true, "trashed": false, "parents": []any{},
+		})
+	}
 	if f.deniedByTok[tok+"|"+id] {
 		return jsonResp(403, map[string]any{"error": map[string]any{"code": 403, "status": "PERMISSION_DENIED"}})
 	}

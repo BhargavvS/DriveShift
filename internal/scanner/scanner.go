@@ -150,14 +150,13 @@ func (s *Scanner) seedOne(ctx context.Context, migrationID string) (bool, error)
 	if err != nil {
 		return false, err // leave PENDING; reconnect/backoff resumes seeding
 	}
-	about, err := s.Google.About(ctx, tok)
+	rootID, err := s.Google.RootFolderID(ctx, tok)
 	if err != nil {
 		if isPermanentGoogleErr(err) {
 			return true, s.failSeed(ctx, mig.ID, "SOURCE_UNAVAILABLE", "Could not resolve the source account root folder.")
 		}
 		return false, err
 	}
-	rootID := about.RootFolderID
 	if rootID == "" {
 		return true, s.failSeed(ctx, mig.ID, "SOURCE_ROOT_UNKNOWN", "Google did not report a source root folder.")
 	}

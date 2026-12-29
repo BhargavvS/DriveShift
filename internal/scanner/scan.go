@@ -18,19 +18,19 @@ import (
 )
 
 // planPlacement loads the frozen manifest and resolves FR8 placement. The
-// concrete source root ID is re-resolved via about.get as the source account
-// (the same authoritative resolution seeding used, FR6 §3.2) — any failure
-// aborts completion for this step so it retries rather than guessing roots.
+// concrete source root ID is re-resolved via files.get("root") as the source
+// account (the same authoritative resolution seeding used, FR6 §3.2) — any
+// failure aborts completion for this step so it retries rather than guessing.
 func (s *Scanner) planPlacement(ctx context.Context, migrationID, mode, userID, sourceAccountID, destRootID string) (placement.Plan, error) {
 	tok, err := s.Tokens.EnsureAccessToken(ctx, userID, sourceAccountID)
 	if err != nil {
 		return placement.Plan{}, err
 	}
-	about, err := s.Google.About(ctx, tok)
+	sourceRootID, err := s.Google.RootFolderID(ctx, tok)
 	if err != nil {
 		return placement.Plan{}, err
 	}
-	if about.RootFolderID == "" {
+	if sourceRootID == "" {
 		return placement.Plan{}, fmt.Errorf("source root folder ID not reported by Google")
 	}
 	rows, err := s.Pool.Query(ctx, `
@@ -52,7 +52,7 @@ func (s *Scanner) planPlacement(ctx context.Context, migrationID, mode, userID, 
 	if err := rows.Err(); err != nil {
 		return placement.Plan{}, err
 	}
-	return placement.Resolve(items, mode, about.RootFolderID, destRootID), nil
+	return placement.Resolve(items, mode, sourceRootID, destRootID), nil
 }
 
 // applyPlacement persists FR8 post-scan planning inside the completion
