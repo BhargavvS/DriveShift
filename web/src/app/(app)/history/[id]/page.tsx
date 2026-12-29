@@ -1,9 +1,11 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { ArrowLeftIcon, ArrowLeftRightIcon, HistoryIcon } from "lucide-react";
+import { FileIconTile } from "@/components/file-icon";
 import { StatusBadge, VerifiedBadge } from "@/components/status-badge";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,6 +25,7 @@ import {
 } from "@/components/ui/empty";
 import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -31,54 +34,135 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { useAllMigrations } from "@/hooks/use-all-migrations";
+import { apiFetch, apiPost, ApiError } from "@/lib/api";
 import {
-  migrationPercent,
-  type MigrationStatus,
-} from "@/lib/data";
-import { useState } from "react";
+  fmtDateTime,
+  type ApiAudit,
+  type ApiEnvelope,
+  type ApiItem,
+} from "@/lib/api-types";
+import { loginUrl } from "@/lib/api";
+import { useMigrationDetail } from "@/hooks/use-dashboard";
+import type { MigrationStatus } from "@/lib/data";
 
-function fmtDateTime(iso: string, offsetSec = 0): string {
-  const d = new Date(new Date(iso).getTime() + offsetSec * 1000);
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-  }).format(d);
-}
-
-const ITEM_NAMES = [
-  "Projects/Project1.pdf",
-  "Projects/Project2.pdf",
-  "Projects/source-code.zip",
-  "resume.pdf",
-  "Semester notes/os-notes.pdf",
-  "Semester notes/dbms-notes.pdf",
-  "timetable-fall.pdf",
-  "Photos 2025/IMG_001.jpg",
-];
-
-function itemState(index: number, status: MigrationStatus): string {
-  if (status === "COMPLETED") return "Verified";
-  if (status === "PARTIALLY_COMPLETED")
-    return index >= ITEM_NAMES.length - 2 ? "Failed" : "Verified";
-  if (status === "IN_PROGRESS") return index < 3 ? "Verified" : index === 3 ? "Copying" : "Pending";
-  if (status === "ACTION_REQUIRED") return index === 0 ? "Failed" : "Pending";
-  return "Pending";
+function verificationPill(item: ApiItem) {
+  if (item.verificationStatus === "VERIFIED") return <VerifiedBadge />;
+  if (item.verificationStatus === "FAILED" || item.copyStatus === "FAILED_PERMANENT")
+    return (
+      <Badge
+        variant="destructive"
+        className="border-transparent bg-red-600! font-normal text-white hover:bg-red-600/90"
+      >
+        <span className="size-1.5 rounded-full bg-white" />
+        Failed
+      </Badge>
+    );
+  if (item.copyStatus === "SKIPPED")
+    return <Badge variant="outline" className="font-normal">Skipped</Badge>;
+  if (item.copyStatus === "BLOCKED")
+    return <Badge variant="outline" className="font-normal">Blocked</Badge>;
+  if (item.copyStatus === "IN_PROGRESS" || item.copyStatus === "COPIED")
+    return <Badge variant="outline" className="font-normal">Copying</Badge>;
+  return (
+    <Badge
+      variant="outline"
+      className="border-transparent bg-yellow-400 font-normal text-black hover:bg-yellow-400/90"
+    >
+      <span className="size-1.5 rounded-full bg-white" />
+      Pending
+    </Badge>
+  );
 }
 
 export default function MigrationDetailPage() {
   const router = useRouter();
   const { id } = useParams<{ id: string }>();
-  const migrations = useAllMigrations();
-  const migration = migrations.find((m) => m.id === id);
-  const [override, setOverride] = useState<MigrationStatus | null>(null);
-  const [cleanupChoice, setCleanupChoice] = useState<string | null>(null);
 
-  if (!migration) {
+  const [loading, setLoading] = useState(true);
+  const [unauth, setUnauth] = useState(false);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [items, setItems] = useState<ApiItem[]>([]);
+  const [audit, setAudit] = useState<ApiAudit[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [itemsRes, auditRes] = await Promise.all([
+          apiFetch<ApiEnvelope<ApiItem>>(`/api/v1/migrations/${id}/items?pageSize=50`),
+          apiFetch<ApiEnvelope<ApiAudit>>(`/api/v1/migrations/${id}/audit?pageSize=50`),
+        ]);
+        if (cancelled) return;
+        setItems(itemsRes.items);
+        setAudit(auditRes.items);
+        setLoading(false);
+      } catch (e) {
+        if (cancelled) return;
+        if (e instanceof ApiError && e.status === 401) setUnauth(true);
+        else if (e instanceof ApiError && e.status === 404) setNotFound(true);
+        else setLoadError(e instanceof Error ? e.message : "Could not load this migration.");
+        setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, reloadKey]);
+
+  const [statusOverride, setStatusOverride] = useState<MigrationStatus | null>(null);
+  const { detail, refresh } = useMigrationDetail(id);
+  // Polled detail is authoritative while loading/refreshing; the override only
+  // bridges the brief gap right after a control POST, before the next poll.
+  const status = (detail?.status ?? statusOverride ?? "QUEUED") as MigrationStatus;
+
+  async function control(path: string, payload?: unknown, label?: string) {
+    setBusy(label ?? path);
+    setActionError(null);
+    try {
+      await apiPost(path, payload ?? {});
+      const d = await refresh();
+      if (d?.status) setStatusOverride(d.status as MigrationStatus);
+      setReloadKey((k) => k + 1);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : "That action failed.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (loading) {
+    return (
+      <>
+        <Skeleton className="h-8 w-40" />
+        <Skeleton className="h-10 w-72" />
+        <Skeleton className="h-44 rounded-xl" />
+        <Skeleton className="h-64 rounded-xl" />
+        <Skeleton className="h-48 rounded-xl" />
+      </>
+    );
+  }
+
+  if (unauth) {
+    return (
+      <Empty className="glass border">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <HistoryIcon />
+          </EmptyMedia>
+          <EmptyTitle>Sign in to view this migration</EmptyTitle>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button render={<a href={loginUrl(`/history/${id}`)} />}>Sign in with Google</Button>
+        </EmptyContent>
+      </Empty>
+    );
+  }
+
+  if (notFound) {
     return (
       <Empty className="glass border">
         <EmptyHeader>
@@ -86,9 +170,7 @@ export default function MigrationDetailPage() {
             <HistoryIcon />
           </EmptyMedia>
           <EmptyTitle>Migration not found</EmptyTitle>
-          <EmptyDescription>
-            This migration may have been removed, or the link is stale.
-          </EmptyDescription>
+          <EmptyDescription>This migration may have been removed, or the link is stale.</EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
           <Button onClick={() => router.push("/history")}>Back to History</Button>
@@ -97,18 +179,30 @@ export default function MigrationDetailPage() {
     );
   }
 
-  const status = override ?? migration.status;
-  const shown = { ...migration, status };
-  const pct = migrationPercent(shown);
-  const audit = [
-    { action: "Migration created", offset: 0 },
-    { action: `Scan completed — ${migration.filesTotal + migration.foldersTotal} items discovered`, offset: 17 },
-    { action: `Folders created and verified (${migration.foldersVerified})`, offset: 61 },
-    { action: "File copy in progress", offset: 159 },
-    ...(migration.failed > 0
-      ? [{ action: `${migration.failed} item(s) failed permanently`, offset: 240 }]
-      : []),
-  ];
+  if (loadError) {
+    return (
+      <Alert variant="destructive">
+        <AlertTitle>Couldn’t load this migration</AlertTitle>
+        <AlertDescription className="flex flex-col gap-3">
+          <span>{loadError}</span>
+          <span>
+            <Button variant="outline" size="sm" onClick={() => setReloadKey((k) => k + 1)}>
+              Retry
+            </Button>
+          </span>
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
+  const p = detail?.progress;
+  const total = p ? p.totalFiles + p.totalFolders : 0;
+  const done = p ? p.verifiedFiles + p.verifiedFolders : 0;
+  const pct = total > 0 ? Math.round((done / total) * 100) : status === "COMPLETED" ? 100 : 0;
+  const canControl = !["COMPLETED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED"].includes(status);
+  const cleanupAction = detail?.cleanup?.action ?? null;
+  const cleanupIntent = detail?.cleanup?.intent ?? "KEEP_SOURCE";
+  const warnings = detail?.warnings ?? [];
 
   return (
     <>
@@ -117,21 +211,18 @@ export default function MigrationDetailPage() {
           <ArrowLeftIcon data-icon="inline-start" />
           Back to History
         </Button>
-        <span className="font-mono text-xs text-muted-foreground">{migration.id}</span>
+        <span className="font-mono text-xs text-muted-foreground">{id}</span>
       </div>
 
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-1">
           <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-[-0.02em]">
             <ArrowLeftRightIcon data-icon="inline-start" />
-            {migration.title}
+            {detail?.sourceEmail ?? "Source"} → {detail?.destinationEmail ?? "Destination"}
           </h1>
           <p className="font-mono text-xs break-all text-muted-foreground">
-            {migration.sourceEmail} → {migration.destinationEmail} · {migration.mode} ·{" "}
-            {migration.phase}
-          </p>
-          <p className="text-sm text-muted-foreground">
-            Created {fmtDateTime(migration.createdAt)}
+            {detail?.folderStructure ?? ""} · {detail?.currentPhase ?? ""}
+            {detail?.createdAt ? ` · Created ${fmtDateTime(detail.createdAt)}` : ""}
           </p>
         </div>
         <StatusBadge status={status} />
@@ -140,8 +231,27 @@ export default function MigrationDetailPage() {
       {status === "ACTION_REQUIRED" && (
         <Alert>
           <AlertDescription>
-            Action needed: the source account needs reconnecting before this
-            migration can continue. Reconnect it from Accounts, then resume.
+            Action needed: reconnect the account from Accounts, then resume this
+            migration.
+          </AlertDescription>
+        </Alert>
+      )}
+      {actionError && (
+        <Alert variant="destructive">
+          <AlertDescription>{actionError}</AlertDescription>
+        </Alert>
+      )}
+      {warnings.length > 0 && (
+        <Alert>
+          <AlertTitle>Preflight warnings</AlertTitle>
+          <AlertDescription>
+            <ul className="list-disc pl-4">
+              {warnings.map((w: { code: string; message: string }, i: number) => (
+                <li key={i}>
+                  <span className="font-mono text-xs">{w.code}</span> — {w.message}
+                </li>
+              ))}
+            </ul>
           </AlertDescription>
         </Alert>
       )}
@@ -150,21 +260,27 @@ export default function MigrationDetailPage() {
         <CardHeader>
           <CardTitle>Progress</CardTitle>
           <CardDescription>
-            {migration.filesVerified + migration.foldersVerified} of{" "}
-            {migration.filesTotal + migration.foldersTotal} items verified ·{" "}
-            {migration.sizeLabel}
+            {done} of {total} items verified
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <div className="flex items-center gap-3">
-            <Progress value={pct} className="flex-1" />
-            <span className="font-mono text-lg font-medium tabular-nums">{pct}%</span>
+            {p?.scanComplete === false ? (
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label="Scanning">
+                <div className="progress-slide-bar h-full w-1/3 rounded-full" />
+              </div>
+            ) : (
+              <Progress value={pct} className="progress-brand flex-1" />
+            )}
+            <span className="font-mono text-lg font-medium tabular-nums">
+              {p?.scanComplete === false ? "—" : `${pct}%`}
+            </span>
           </div>
           <div className="grid grid-cols-3 gap-3 text-center">
             {[
-              { label: "Files verified", value: `${migration.filesVerified}/${migration.filesTotal}` },
-              { label: "Folders verified", value: `${migration.foldersVerified}/${migration.foldersTotal}` },
-              { label: "Failed", value: String(migration.failed) },
+              { label: "Files verified", value: `${p?.verifiedFiles ?? 0}/${p?.totalFiles ?? 0}` },
+              { label: "Folders verified", value: `${p?.verifiedFolders ?? 0}/${p?.totalFolders ?? 0}` },
+              { label: "Failed", value: String(p?.failedItems ?? 0) },
             ].map((s) => (
               <div key={s.label} className="rounded-lg border bg-card/60 p-3 backdrop-blur">
                 <p className="text-lg font-semibold tabular-nums">{s.value}</p>
@@ -178,53 +294,43 @@ export default function MigrationDetailPage() {
       <Card className="glass lift-card">
         <CardHeader>
           <CardTitle>Items</CardTitle>
+          <CardDescription>First page of manifest items.</CardDescription>
         </CardHeader>
         <CardContent className="px-0">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead className="text-right">Verification</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {ITEM_NAMES.map((name, i) => {
-                const state = itemState(i, status);
-                return (
-                  <TableRow key={name}>
+          {items.length === 0 ? (
+            <p className="px-6 py-8 text-center text-sm text-muted-foreground">
+              No items recorded yet — the scan may still be running.
+            </p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Name</TableHead>
+                  <TableHead className="hidden md:table-cell">Copy</TableHead>
+                  <TableHead className="text-right">Verification</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {items.map((item) => (
+                  <TableRow key={item.id}>
                     <TableCell className="max-w-0">
-                      <span className="block truncate">{name}</span>
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <FileIconTile name={item.name} className="size-7" />
+                        <span className="truncate">{item.name}</span>
+                      </div>
                     </TableCell>
-                    <TableCell className="text-right">
-                      {state === "Verified" ? (
-                        <VerifiedBadge />
-                      ) : state === "Failed" ? (
-                        <Badge
-                          variant="destructive"
-                          className="border-transparent bg-red-600! font-normal text-white hover:bg-red-600/90"
-                        >
-                          <span className="size-1.5 rounded-full bg-white" />
-                          {state}
-                        </Badge>
-                      ) : state === "Pending" ? (
-                        <Badge
-                          variant="outline"
-                          className="border-transparent bg-yellow-400 font-normal text-black hover:bg-yellow-400/90"
-                        >
-                          <span className="size-1.5 rounded-full bg-white" />
-                          {state}
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="font-normal">
-                          {state}
-                        </Badge>
-                      )}
+                    <TableCell className="hidden text-muted-foreground md:table-cell">
+                      {item.copyStatus ?? "—"}
+                      {item.lastError?.message ? (
+                        <span className="block text-xs text-destructive">{item.lastError.message}</span>
+                      ) : null}
                     </TableCell>
+                    <TableCell className="text-right">{verificationPill(item)}</TableCell>
                   </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
+                ))}
+              </TableBody>
+            </Table>
+          )}
         </CardContent>
       </Card>
 
@@ -234,28 +340,35 @@ export default function MigrationDetailPage() {
           <CardDescription>Every recorded event for this migration.</CardDescription>
         </CardHeader>
         <CardContent className="px-0">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Event</TableHead>
-                <TableHead className="text-right">Date &amp; time</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {audit.map((a) => (
-                <TableRow key={a.action}>
-                  <TableCell>{a.action}</TableCell>
-                  <TableCell className="text-right font-mono text-xs whitespace-nowrap text-muted-foreground">
-                    {fmtDateTime(migration.createdAt, a.offset)}
-                  </TableCell>
+          {audit.length === 0 ? (
+            <p className="px-6 py-8 text-center text-sm text-muted-foreground">No audit events yet.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Event</TableHead>
+                  <TableHead className="text-right">Date &amp; time</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHeader>
+              <TableBody>
+                {audit.map((a) => (
+                  <TableRow key={String(a.id)}>
+                    <TableCell>
+                      {a.action}
+                      {a.actor ? <span className="block text-xs text-muted-foreground">{a.actor}</span> : null}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs whitespace-nowrap text-muted-foreground">
+                      {fmtDateTime(a.createdAt)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
         </CardContent>
       </Card>
 
-      {(status === "COMPLETED" || status === "PARTIALLY_COMPLETED") && (
+      {(status === "COMPLETED" || status === "PARTIALLY_COMPLETED" || cleanupIntent === "TRASH_SOURCE") && (
         <Card className="glass lift-card">
           <CardHeader>
             <CardTitle>Source cleanup</CardTitle>
@@ -264,22 +377,37 @@ export default function MigrationDetailPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
-            {cleanupChoice ? (
+            {cleanupAction ? (
               <p className="text-sm text-muted-foreground">
                 Decision recorded:{" "}
                 <span className="font-medium text-foreground">
-                  {cleanupChoice === "TRASH"
-                    ? "trash verified source items"
-                    : "keep source files"}
+                  {cleanupAction === "TRASH_SOURCE" ? "trash verified source items" : "keep source files"}
                 </span>
                 .
               </p>
             ) : (
               <div className="flex flex-wrap gap-2">
-                <Button variant="outline" onClick={() => setCleanupChoice("KEEP")}>
+                <Button
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void control(`/api/v1/migrations/${id}/approval`, { action: "KEEP_SOURCE", confirm: true }, "keep")
+                  }
+                >
                   Keep source
                 </Button>
-                <Button onClick={() => setCleanupChoice("TRASH")}>Trash source</Button>
+                <Button
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void control(
+                      `/api/v1/migrations/${id}/approval`,
+                      { action: "TRASH_SOURCE", scope: { verifiedOnly: true }, confirm: true },
+                      "trash",
+                    )
+                  }
+                >
+                  Trash source
+                </Button>
               </div>
             )}
           </CardContent>
@@ -291,25 +419,35 @@ export default function MigrationDetailPage() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-2">
           {status === "IN_PROGRESS" && (
-            <Button variant="outline" onClick={() => setOverride("PAUSED")}>
+            <Button variant="outline" disabled={busy !== null} onClick={() => void control(`/api/v1/migrations/${id}/pause`, {}, "pause")}>
               Pause
             </Button>
           )}
           {status === "PAUSED" && (
-            <Button variant="outline" onClick={() => setOverride("QUEUED")}>
+            <Button variant="outline" disabled={busy !== null} onClick={() => void control(`/api/v1/migrations/${id}/resume`, {}, "resume")}>
+              Resume
+            </Button>
+          )}
+          {status === "ACTION_REQUIRED" && (
+            <Button variant="outline" disabled={busy !== null} onClick={() => void control(`/api/v1/migrations/${id}/resume`, {}, "resume")}>
               Resume
             </Button>
           )}
           {(status === "PARTIALLY_COMPLETED" || status === "FAILED") && (
-            <Button variant="outline" onClick={() => setOverride("QUEUED")}>
+            <Button
+              variant="outline"
+              disabled={busy !== null}
+              onClick={() => void control(`/api/v1/migrations/${id}/retry`, { retryAllEligible: true, includeBlockedDependents: true }, "retry")}
+            >
               Retry failed items
             </Button>
           )}
         </div>
-        {["QUEUED", "SCANNING", "IN_PROGRESS", "PAUSED"].includes(status) && (
+        {canControl && (
           <Button
             className="border-transparent bg-red-600 text-white hover:bg-red-600/90"
-            onClick={() => setOverride("CANCELLED")}
+            disabled={busy !== null}
+            onClick={() => void control(`/api/v1/migrations/${id}/cancel`, {}, "cancel")}
           >
             Cancel migration
           </Button>

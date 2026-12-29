@@ -1,7 +1,9 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { useEffect, useState } from "react";
+import { usePathname, useRouter } from "next/navigation";
 import {
   ArrowLeftRightIcon,
   HistoryIcon,
@@ -10,7 +12,7 @@ import {
   PlusIcon,
   UsersRoundIcon,
 } from "lucide-react";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { AccountAvatar } from "@/components/account-avatar";
 import { Button } from "@/components/ui/button";
 import {
   Sidebar,
@@ -25,7 +27,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
 import { Separator } from "@/components/ui/separator";
-import { currentUser } from "@/lib/data";
+import { apiFetch } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const NAV = [
@@ -37,6 +39,23 @@ const NAV = [
 
 export function AppSidebar() {
   const pathname = usePathname();
+  const router = useRouter();
+  const [me, setMe] = useState<{ email: string; displayName: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch<{ email: string; displayName?: string }>("/api/v1/me");
+        if (!cancelled) setMe({ email: res.email, displayName: res.displayName || res.email.split("@")[0] });
+      } catch {
+        // unauthenticated: keep placeholder until sign-in completes
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pathname]);
 
   return (
     <Sidebar variant="inset" collapsible="icon" className="backdrop-blur-xl">
@@ -45,9 +64,14 @@ export function AppSidebar() {
           href="/dashboard"
           className="flex items-center gap-2.5 px-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
         >
-          <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-foreground text-background">
-            <ArrowLeftRightIcon data-icon="inline-start" />
-          </span>
+          <Image
+            src="/logo-mark.png"
+            alt="DriveShift"
+            width={96}
+            height={64}
+            priority
+            className="h-8 w-auto shrink-0 rounded-md bg-white object-contain"
+          />
           <span className="flex flex-col gap-0.5 group-data-[collapsible=icon]:hidden">
             <span className="text-[15px] leading-none font-semibold tracking-[-0.02em]">
               DriveShift
@@ -87,7 +111,7 @@ export function AppSidebar() {
                       className={cn(
                         "text-[13.5px] font-medium tracking-[-0.005em]",
                         active &&
-                          "bg-foreground text-background hover:bg-foreground hover:text-background",
+                          "bg-primary text-primary-foreground hover:bg-primary hover:text-primary-foreground",
                       )}
                     >
                       <item.icon data-icon="inline-start" />
@@ -104,23 +128,33 @@ export function AppSidebar() {
       <SidebarFooter className="px-3 pb-4">
         <Separator className="mb-3" />
         <div className="flex items-center gap-2.5 px-1">
-          <Avatar className="size-8">
-            <AvatarFallback className="bg-foreground text-xs text-background">
-              {currentUser.initials}
-            </AvatarFallback>
-          </Avatar>
+          <AccountAvatar
+            email={me?.email ?? ""}
+            displayName={me?.displayName ?? ""}
+            className="size-8"
+          />
           <span className="flex min-w-0 flex-1 flex-col group-data-[collapsible=icon]:hidden">
-            <span className="truncate text-sm font-medium">{currentUser.name}</span>
+            <span className="truncate text-sm font-medium">
+              {me?.displayName ?? "Signed out"}
+            </span>
             <span className="truncate text-xs text-muted-foreground">
-              {currentUser.email}
+              {me?.email ?? "Sign in to continue"}
             </span>
           </span>
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label="Sign out (demo)"
+            aria-label="Sign out"
             className="group-data-[collapsible=icon]:hidden"
-            render={<Link href="/login" />}
+            onClick={async () => {
+              try {
+                await apiFetch("/api/v1/auth/logout", { method: "POST" });
+              } catch {
+                // API unreachable — still return to the login screen.
+              }
+              router.push("/login");
+              router.refresh();
+            }}
           >
             <LogOutIcon data-icon="inline-start" />
           </Button>

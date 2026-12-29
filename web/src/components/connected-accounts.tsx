@@ -13,7 +13,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { AccountAvatar } from "@/components/account-avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,13 +25,11 @@ import {
 } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
-import { useDisconnectedAccountIds } from "@/hooks/use-disconnected-accounts";
+import { apiFetch, ApiError } from "@/lib/api";
+import { startConnect } from "@/lib/connect";
 import {
-  accounts,
-  disconnectAccountId,
   formatBytes,
   isStorageFull,
-  reconnectAccountId,
   storageBarClass,
   storagePercent,
   type Account,
@@ -58,7 +56,6 @@ function AccountDetailDialog({
     ["Email", account.email],
     ["Display name", account.displayName],
     ["Status", disconnected ? "Disconnected" : account.status],
-    ["Provider subject", account.subject],
     ["Account ID", account.id],
     ["Connected since", account.connectedSince],
     ["Last validated", account.lastValidatedAt],
@@ -83,11 +80,11 @@ function AccountDetailDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2.5">
-            <Avatar className="size-8">
-              <AvatarFallback className="bg-foreground text-xs text-background">
-                {account.displayName.slice(0, 2).toUpperCase()}
-              </AvatarFallback>
-            </Avatar>
+            <AccountAvatar
+              email={account.email}
+              displayName={account.displayName}
+              className="size-8"
+            />
             <span className="min-w-0 truncate">{account.email}</span>
           </DialogTitle>
           <DialogDescription>Connected account details</DialogDescription>
@@ -156,14 +153,58 @@ function AccountDetailDialog({
   );
 }
 
-export function ConnectedAccounts() {
-  const disconnectedIds = useDisconnectedAccountIds();
+export function ConnectedAccounts({
+  accounts,
+  onChanged,
+}: {
+  accounts: Account[];
+  onChanged?: () => void;
+}) {
   const [selected, setSelected] = useState<Account | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  async function handleDisconnect(account: Account) {
+    setBusyId(account.id);
+    setActionError(null);
+    try {
+      await apiFetch(`/api/v1/accounts/${account.id}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+      });
+      onChanged?.();
+    } catch (e) {
+      setActionError(
+        e instanceof ApiError
+          ? e.message
+          : "Could not disconnect this account. Please try again.",
+      );
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleReconnect(account: Account) {
+    setBusyId(account.id);
+    setActionError(null);
+    try {
+      await startConnect(account.canDestination ? "destination" : "source", account.id);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : "Could not start reconnect.");
+      setBusyId(null);
+    }
+  }
 
   return (
     <div className="flex flex-col divide-y">
+      {actionError && (
+        <p className="px-2 py-3 text-sm text-destructive" role="alert">
+          {actionError}
+        </p>
+      )}
       {accounts.map((a) => {
-        const disconnected = disconnectedIds.includes(a.id);
+        const disconnected = a.status === "DISCONNECTED";
         const full = isStorageFull(a);
         return (
           <div
@@ -172,11 +213,7 @@ export function ConnectedAccounts() {
           >
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
               <div className="flex min-w-0 items-center gap-3 sm:flex-1">
-                <Avatar className="size-9 shrink-0">
-                  <AvatarFallback className="bg-foreground text-xs text-background">
-                    {a.displayName.slice(0, 2).toUpperCase()}
-                  </AvatarFallback>
-                </Avatar>
+                <AccountAvatar email={a.email} displayName={a.displayName} />
                 <button
                   type="button"
                   onClick={() => setSelected(a)}
@@ -206,10 +243,11 @@ export function ConnectedAccounts() {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => reconnectAccountId(a.id)}
+                    disabled={busyId === a.id}
+                    onClick={() => void handleReconnect(a)}
                   >
                     <Link2Icon data-icon="inline-start" />
-                    Reconnect
+                    {busyId === a.id ? "Reconnecting…" : "Reconnect"}
                   </Button>
                 ) : (
                   <AlertDialog>
@@ -233,8 +271,11 @@ export function ConnectedAccounts() {
                       </AlertDialogHeader>
                       <AlertDialogFooter>
                         <AlertDialogCancel>Cancel</AlertDialogCancel>
-                        <AlertDialogAction onClick={() => disconnectAccountId(a.id)}>
-                          Disconnect
+                        <AlertDialogAction
+                          disabled={busyId === a.id}
+                          onClick={() => void handleDisconnect(a)}
+                        >
+                          {busyId === a.id ? "Disconnecting…" : "Disconnect"}
                         </AlertDialogAction>
                       </AlertDialogFooter>
                     </AlertDialogContent>
@@ -258,7 +299,7 @@ export function ConnectedAccounts() {
 
       <AccountDetailDialog
         account={selected}
-        disconnected={selected ? disconnectedIds.includes(selected.id) : false}
+        disconnected={selected ? selected.status === "DISCONNECTED" : false}
         onClose={() => setSelected(null)}
       />
     </div>

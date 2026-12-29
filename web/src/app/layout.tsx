@@ -14,6 +14,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
+  icons: { icon: "/logo-mark.png" },
   title: "DriveShift — Move your Drive, between Drives",
   description:
     "Migrate files and folders between Google Drive accounts, server-side, with verified results.",

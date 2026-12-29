@@ -155,7 +155,29 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/migrations/{migrationId}/approval", s.withAuth(s.limitBy("control", s.approveMigration)))
 	mux.Handle("GET /metrics", s.metricsHandler())
 
-	return s.securityHeaders(s.requestID(mux))
+	return s.cors(s.securityHeaders(s.requestID(mux)))
+}
+
+// cors allows the configured frontend origin (any port) to call the API with
+// credentials from the browser. Non-matching origins get no CORS headers.
+func (s *Server) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && origin == s.Cfg.FrontendURL {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Add("Vary", "Origin")
+			h.Set("Access-Control-Allow-Credentials", "true")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key, X-Request-ID")
+			h.Set("Access-Control-Expose-Headers", "X-Request-ID")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) requestID(next http.Handler) http.Handler {
@@ -461,7 +483,14 @@ func (s *Server) connectStart(w http.ResponseWriter, r *http.Request) {
 	if force {
 		extra.Set("prompt", "consent")
 	}
-	http.Redirect(w, r, s.Google.AuthURL(s.Cfg.ConnectRedirectURL, scopes, state, challenge, extra), http.StatusFound)
+	authURL := s.Google.AuthURL(s.Cfg.ConnectRedirectURL, scopes, state, challenge, extra)
+	// Browser fetch() cannot follow a cross-origin 302 to Google; the SPA asks
+	// for ?format=json and navigates itself. Default (no param) stays a 302.
+	if r.URL.Query().Get("format") == "json" {
+		writeJSON(w, http.StatusOK, map[string]any{"authorizationUrl": authURL})
+		return
+	}
+	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
 func (s *Server) connectCallback(w http.ResponseWriter, r *http.Request) {

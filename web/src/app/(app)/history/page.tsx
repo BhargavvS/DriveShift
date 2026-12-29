@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import Link from "next/link";
 import { HistoryIcon, PlusIcon, SearchIcon } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -16,6 +17,7 @@ import {
 } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -25,8 +27,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useAllMigrations } from "@/hooks/use-all-migrations";
-import { migrationPercent, type MigrationRecord } from "@/lib/data";
+import { loginUrl } from "@/lib/api";
+import { useMigrationsList } from "@/hooks/use-migrations";
+import {
+  migrationPercent,
+  type MigrationRecord,
+} from "@/lib/data";
 
 type Filter = "ALL" | "ACTIVE" | "COMPLETED" | "NEEDS_ATTENTION";
 
@@ -42,11 +48,12 @@ function matchesFilter(m: MigrationRecord, f: Filter): boolean {
   if (f === "ACTIVE")
     return ["QUEUED", "SCANNING", "IN_PROGRESS"].includes(m.status);
   if (f === "COMPLETED") return m.status === "COMPLETED";
-  return ["ACTION_REQUIRED", "FAILED", "PARTIALLY_COMPLETED"].includes(m.status);
+  return ["ACTION_REQUIRED", "FAILED", "PARTIALLY_COMPLETED", "CANCELLED"].includes(m.status);
 }
 
 export default function HistoryPage() {
-  const migrations = useAllMigrations();
+  const { state, migrations, hasMore, loadingMore, loadMore, error, retry } =
+    useMigrationsList();
   const [filter, setFilter] = useState<Filter>("ALL");
   const [search, setSearch] = useState("");
 
@@ -62,11 +69,52 @@ export default function HistoryPage() {
     );
   }, [migrations, filter, search]);
 
+  if (state === "loading") {
+    return (
+      <>
+        <Skeleton className="h-9 w-36" />
+        <Skeleton className="h-10 w-72" />
+        <Skeleton className="h-72 rounded-xl" />
+      </>
+    );
+  }
+
+  if (state === "unauthenticated") {
+    return (
+      <Empty className="glass border">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <HistoryIcon />
+          </EmptyMedia>
+          <EmptyTitle>Sign in to see your history</EmptyTitle>
+          <EmptyDescription>Your migrations will appear here once signed in.</EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button render={<a href={loginUrl("/history")} />}>Sign in with Google</Button>
+        </EmptyContent>
+      </Empty>
+    );
+  }
+
+  if (state === "error") {
+    return (
+      <Alert variant="destructive">
+        <AlertTitle>Couldn’t load history</AlertTitle>
+        <AlertDescription className="flex flex-col gap-3">
+          <span>{error}</span>
+          <span>
+            <Button variant="outline" size="sm" onClick={retry}>Retry</Button>
+          </span>
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   return (
     <>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex flex-col gap-1">
-          <h1 className="text-2xl font-semibold tracking-[-0.02em]">History</h1>
+          <h1 className="text-3xl font-semibold tracking-[-0.03em]">History</h1>
           <p className="text-sm text-muted-foreground">
             Every migration, its progress, and what happened along the way.
           </p>
@@ -101,6 +149,13 @@ export default function HistoryPage() {
           />
         </div>
       </div>
+
+      {hasMore && migrations.length > 0 && (
+        <p className="text-xs text-muted-foreground">
+          Showing {migrations.length} loaded migrations — filters and search
+          apply to loaded rows. Load more to see older ones.
+        </p>
+      )}
 
       {visible.length === 0 ? (
         <Empty className="glass border">
@@ -151,7 +206,7 @@ export default function HistoryPage() {
                     </TableCell>
                     <TableCell className="hidden w-48 lg:table-cell">
                       <div className="flex items-center gap-2">
-                        <Progress value={migrationPercent(m)} className="flex-1" />
+                        <Progress value={migrationPercent(m)} className="progress-brand flex-1" />
                         <span className="w-10 font-mono text-xs text-muted-foreground tabular-nums">
                           {migrationPercent(m)}%
                         </span>
@@ -178,6 +233,14 @@ export default function HistoryPage() {
             </Table>
           </CardContent>
         </Card>
+      )}
+
+      {hasMore && (
+        <div className="flex justify-center">
+          <Button variant="outline" disabled={loadingMore} onClick={() => void loadMore()}>
+            {loadingMore ? "Loading…" : "Load more migrations"}
+          </Button>
+        </div>
       )}
     </>
   );

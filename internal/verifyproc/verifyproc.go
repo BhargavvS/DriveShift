@@ -89,7 +89,7 @@ func (it *claimedItem) expect() Expect {
 
 const claimSQL = `
 WITH claimed AS (
-	SELECT mi.id FROM migration_items mi
+	SELECT mi.id, mi.migration_id FROM migration_items mi
 	JOIN migrations m ON m.id = mi.migration_id
 	WHERE m.current_phase='FILE_VERIFY' AND m.status='IN_PROGRESS'
 	  AND m.paused_at IS NULL AND m.cancel_requested_at IS NULL
@@ -105,7 +105,7 @@ WITH claimed AS (
 UPDATE migration_items mi
 SET locked_by=$2, locked_until=now() + interval '30 seconds',
     lease_version=lease_version+1, updated_at=now()
-FROM claimed JOIN migrations m ON m.id = mi.migration_id
+FROM claimed JOIN migrations m ON m.id = claimed.migration_id
 WHERE mi.id = claimed.id
 RETURNING mi.id::text, mi.migration_id::text, m.user_id::text, m.destination_account_id::text,
 	m.destination_folder_id, mi.source_entry_id, mi.name, mi.mime_type,

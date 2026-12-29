@@ -99,7 +99,7 @@ const folderPhaseWhere = `m.current_phase IN ('FOLDER_CREATE','FOLDER_VERIFY')
 func (p *Processor) claimCreate(ctx context.Context, migrationID string) (*claimedMapping, error) {
 	cm, err := scanClaimed(p.Pool.QueryRow(ctx, `
 		WITH claimed AS (
-			SELECT mp.id FROM migration_folder_mappings mp
+			SELECT mp.id, mp.migration_id FROM migration_folder_mappings mp
 			JOIN migrations m ON m.id = mp.migration_id
 			WHERE `+folderPhaseWhere+`
 			  AND mp.status IN ('PENDING','RETRY_WAIT')
@@ -112,7 +112,7 @@ func (p *Processor) claimCreate(ctx context.Context, migrationID string) (*claim
 		UPDATE migration_folder_mappings mp
 		SET status='CREATING', locked_by=$2, locked_until=now() + interval '30 seconds',
 		    lease_version=lease_version+1, updated_at=now()
-		FROM claimed JOIN migrations m ON m.id = mp.migration_id
+		FROM claimed JOIN migrations m ON m.id = claimed.migration_id
 		WHERE mp.id = claimed.id
 		RETURNING `+claimCols, migrationID, p.WorkerID))
 	if err != nil {
@@ -127,7 +127,7 @@ func (p *Processor) claimCreate(ctx context.Context, migrationID string) (*claim
 func (p *Processor) claimVerify(ctx context.Context, migrationID string) (*claimedMapping, error) {
 	cm, err := scanClaimed(p.Pool.QueryRow(ctx, `
 		WITH claimed AS (
-			SELECT mp.id FROM migration_folder_mappings mp
+			SELECT mp.id, mp.migration_id FROM migration_folder_mappings mp
 			JOIN migrations m ON m.id = mp.migration_id
 			WHERE `+folderPhaseWhere+`
 			  AND mp.status='CREATED'
@@ -138,7 +138,7 @@ func (p *Processor) claimVerify(ctx context.Context, migrationID string) (*claim
 		UPDATE migration_folder_mappings mp
 		SET status='VERIFYING', locked_by=$2, locked_until=now() + interval '30 seconds',
 		    lease_version=lease_version+1, updated_at=now()
-		FROM claimed JOIN migrations m ON m.id = mp.migration_id
+		FROM claimed JOIN migrations m ON m.id = claimed.migration_id
 		WHERE mp.id = claimed.id
 		RETURNING `+claimCols, migrationID, p.WorkerID))
 	if err != nil {

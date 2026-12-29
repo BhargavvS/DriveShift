@@ -100,7 +100,7 @@ func TestScanRowDerivesCapabilitiesAndKeepsSecretsOffJSON(t *testing.T) {
 	var exp *time.Time
 	r, err := scanRow(func(dest ...any) error {
 		vals := []any{"id-1", "GOOGLE", "sub-1", "a@b.c", "A B", "ACTIVE",
-			[]string{"https://www.googleapis.com/auth/drive.readonly"}, (*time.Time)(nil), (*time.Time)(nil),
+			[]string{"https://www.googleapis.com/auth/drive.readonly"}, (*time.Time)(nil), (*time.Time)(nil), (*time.Time)(nil),
 			[]byte("enc-access"), []byte("enc-refresh"), exp}
 		for i, d := range dest {
 			switch p := d.(type) {

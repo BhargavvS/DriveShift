@@ -17,14 +17,19 @@ services:
 
   rabbitmq:
     image: rabbitmq:3-management-alpine
+    # Run as the rabbitmq user directly: as root, the entrypoint creates
+    # /var/lib/rabbitmq/.erlang.cookie root-owned and Erlang (dropped to the
+    # rabbitmq user) dies with "eacces" on Docker Desktop.
+    user: rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: driveshift
       RABBITMQ_DEFAULT_PASS: driveshift
     ports:
       - "5672:5672"
       - "15672:15672"
-    volumes:
-      - driveshift-rabbit:/var/lib/rabbitmq
+    # No data volume: on Docker Desktop (Windows) a named volume here fails
+    # with ".erlang.cookie: eacces". Queue state is reconstructable from the
+    # Postgres outbox, so persistence is unnecessary for local dev.
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s

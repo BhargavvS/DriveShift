@@ -97,7 +97,36 @@ func parseScopes(v string) []string {
 	return out
 }
 
+// loadDotEnv reads a local .env (repo root or parent) into the process
+// environment for variables not already set. Real environment wins.
+func loadDotEnv() {
+	for _, path := range []string{".env", "../.env"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			line = strings.TrimPrefix(line, "export ")
+			key, val, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			key = strings.TrimSpace(key)
+			val = strings.Trim(strings.TrimSpace(val), `"'`)
+			if key != "" && os.Getenv(key) == "" {
+				_ = os.Setenv(key, val)
+			}
+		}
+		return
+	}
+}
+
 func Load() (*Config, error) {
+	loadDotEnv()
 	cfg := &Config{
 		Env:                 envOr("APP_ENV", "local"),
 		HTTPAddr:            envOr("HTTP_ADDR", ":8080"),
@@ -110,6 +139,15 @@ func Load() (*Config, error) {
 		SourceScopes:        parseScopes(envOr("GOOGLE_SOURCE_SCOPES", "openid,profile,email,https://www.googleapis.com/auth/drive.readonly")),
 		DestinationScopes:   parseScopes(envOr("GOOGLE_DESTINATION_SCOPES", "openid,profile,email,https://www.googleapis.com/auth/drive.file")),
 		SessionCookieSecure: envOr("SESSION_COOKIE_SECURE", "false") == "true",
+	}
+	if strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")) == "" {
+		// Derive from the listen addr so Google redirect URIs always point at
+		// the port the API actually runs on (avoids 8080-vs-8081 mismatches).
+		port := cfg.HTTPAddr
+		if idx := strings.LastIndex(port, ":"); idx >= 0 {
+			port = port[idx+1:]
+		}
+		cfg.PublicAPIURL = "http://localhost:" + port
 	}
 	if cfg.DatabaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")

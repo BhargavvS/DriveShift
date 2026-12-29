@@ -23,15 +23,21 @@ type ListFilter struct {
 }
 
 type MigrationSummary struct {
-	ID              string    `json:"id"`
-	Status          string    `json:"status"`
-	CurrentPhase    string    `json:"currentPhase"`
-	FolderStructure string    `json:"folderStructure"`
-	TotalItems      int64     `json:"totalItems"`
-	VerifiedFiles   int64     `json:"verifiedFiles"`
-	VerifiedFolders int64     `json:"verifiedFolders"`
-	FailedItems     int64     `json:"failedItems"`
-	CreatedAt       time.Time `json:"createdAt"`
+	ID                   string    `json:"id"`
+	Status               string    `json:"status"`
+	CurrentPhase         string    `json:"currentPhase"`
+	FolderStructure      string    `json:"folderStructure"`
+	SourceAccountID      string    `json:"sourceAccountId"`
+	DestinationAccountID string    `json:"destinationAccountId"`
+	SourceEmail          string    `json:"sourceEmail"`
+	DestinationEmail     string    `json:"destinationEmail"`
+	TotalItems           int64     `json:"totalItems"`
+	TotalFiles           int64     `json:"totalFiles"`
+	TotalFolders         int64     `json:"totalFolders"`
+	VerifiedFiles        int64     `json:"verifiedFiles"`
+	VerifiedFolders      int64     `json:"verifiedFolders"`
+	FailedItems          int64     `json:"failedItems"`
+	CreatedAt            time.Time `json:"createdAt"`
 }
 
 var terminalStatuses = map[string]bool{
@@ -82,8 +88,15 @@ func (s *Service) List(ctx context.Context, userID string, f ListFilter) ([]Migr
 	// Row-derived counts (never trusted counters, §3.2).
 	q := `
 		SELECT m.id::text, m.status, m.current_phase, m.folder_structure, m.cancel_requested_at, m.created_at,
-		` + sprintfCounts("m.id::text") + `
-		FROM migrations m WHERE ` + where + `
+			m.source_account_id::text, m.destination_account_id::text,
+			COALESCE(sa.email,''), COALESCE(da.email,''),
+			(SELECT count(*) FROM migration_items i WHERE i.migration_id = m.id AND i.entry_type='FILE' AND i.copy_status <> 'SKIPPED'),
+			(SELECT count(*) FROM migration_items i WHERE i.migration_id = m.id AND i.entry_type='FOLDER' AND i.copy_status <> 'SKIPPED'),
+		` + sprintfCounts("m.id") + `
+		FROM migrations m
+		LEFT JOIN connected_accounts sa ON sa.id = m.source_account_id
+		LEFT JOIN connected_accounts da ON da.id = m.destination_account_id
+		WHERE ` + where + `
 		ORDER BY m.created_at DESC LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 	args = append(args, f.PageSize, (f.Page-1)*f.PageSize)
 	rows, err := s.Pool.Query(ctx, q, args...)
@@ -96,7 +109,9 @@ func (s *Service) List(ctx context.Context, userID string, f ListFilter) ([]Migr
 		var sum MigrationSummary
 		var cancelAt *time.Time
 		if err := rows.Scan(&sum.ID, &sum.Status, &sum.CurrentPhase, &sum.FolderStructure,
-			&cancelAt, &sum.CreatedAt, &sum.TotalItems, &sum.VerifiedFiles,
+			&cancelAt, &sum.CreatedAt, &sum.SourceAccountID, &sum.DestinationAccountID,
+			&sum.SourceEmail, &sum.DestinationEmail, &sum.TotalFiles, &sum.TotalFolders,
+			&sum.TotalItems, &sum.VerifiedFiles,
 			&sum.VerifiedFolders, &sum.FailedItems); err != nil {
 			return nil, 0, retryableFailure()
 		}

@@ -4,14 +4,11 @@ import Link from "next/link";
 import { ArrowRightIcon } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
 import { Progress } from "@/components/ui/progress";
-import { useAllMigrations } from "@/hooks/use-all-migrations";
-import { migrationPercent } from "@/lib/data";
+import { migrationPercent, type MigrationRecord } from "@/lib/data";
 
-export function RecentMigrations() {
-  const migrations = useAllMigrations();
-
+export function RecentMigrations({ migrations }: { migrations: MigrationRecord[] }) {
   if (migrations.length === 0) {
-    return <p className="text-sm text-muted-foreground">Loading migrations…</p>;
+    return <p className="text-sm text-muted-foreground">No migrations yet.</p>;
   }
 
   return (
@@ -30,7 +27,7 @@ export function RecentMigrations() {
             </span>
           </div>
           <div className="flex items-center gap-3">
-            <Progress value={migrationPercent(m)} className="w-24" />
+            <Progress value={migrationPercent(m)} className="progress-brand w-24" />
             <span className="w-10 font-mono text-xs text-muted-foreground tabular-nums">
               {migrationPercent(m)}%
             </span>

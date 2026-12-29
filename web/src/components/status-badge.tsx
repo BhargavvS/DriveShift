@@ -7,6 +7,7 @@ const LABELS: Record<MigrationStatus, string> = {
   SCANNING: "Scanning",
   IN_PROGRESS: "In progress",
   PAUSED: "Paused",
+  CANCEL_REQUESTED: "Cancelling",
   ACTION_REQUIRED: "Action required",
   AWAITING_APPROVAL: "Awaiting approval",
   COMPLETED: "Completed",
@@ -20,6 +21,7 @@ const VARIANTS: Record<MigrationStatus, "default" | "secondary" | "outline" | "d
   SCANNING: "secondary",
   IN_PROGRESS: "default",
   PAUSED: "outline",
+  CANCEL_REQUESTED: "outline",
   ACTION_REQUIRED: "destructive",
   AWAITING_APPROVAL: "secondary",
   COMPLETED: "secondary",
@@ -31,7 +33,8 @@ const VARIANTS: Record<MigrationStatus, "default" | "secondary" | "outline" | "d
 /** Extra colour classes per status (monochrome base + semantic accents). */
 const ACCENTS: Partial<Record<MigrationStatus, string>> = {
   IN_PROGRESS: "border-transparent bg-yellow-400 text-black hover:bg-yellow-400/90",
-  COMPLETED: "border-transparent bg-green-600 text-white hover:bg-green-600/90",
+  COMPLETED:
+    "border-transparent bg-[#10b981] text-white hover:bg-[#10b981]/90 dark:bg-[#34d399] dark:text-black",
   PARTIALLY_COMPLETED:
     "border-transparent bg-orange-500 text-white hover:bg-orange-500/90",
   FAILED: "border-transparent bg-red-600! text-white hover:bg-red-600/90",
@@ -69,7 +72,7 @@ export function VerifiedBadge({ className }: { className?: string }) {
     <Badge
       variant="secondary"
       className={cn(
-        "border-transparent bg-green-600 font-normal text-white hover:bg-green-600/90",
+        "verify-pop border-transparent bg-[#10b981] font-normal text-white hover:bg-[#10b981]/90 dark:bg-[#34d399] dark:text-black",
         className,
       )}
     >

@@ -155,7 +155,7 @@ func (p *Processor) claimItem(ctx context.Context, migrationID string) (*claimed
 	var it claimedItem
 	err := p.Pool.QueryRow(ctx, `
 		WITH claimed AS (
-			SELECT mi.id FROM migration_items mi
+			SELECT mi.id, mi.migration_id FROM migration_items mi
 			JOIN migrations m ON m.id = mi.migration_id
 			JOIN migration_approvals a ON a.migration_id = mi.migration_id AND a.action='TRASH_SOURCE'
 			WHERE mi.migration_id = $1
@@ -173,7 +173,7 @@ func (p *Processor) claimItem(ctx context.Context, migrationID string) (*claimed
 		UPDATE migration_items mi
 		SET cleanup_status='PENDING', locked_by=$2, locked_until=now() + interval '30 seconds',
 		    lease_version=lease_version+1, updated_at=now()
-		FROM claimed JOIN migrations m ON m.id = mi.migration_id
+		FROM claimed JOIN migrations m ON m.id = claimed.migration_id
 		WHERE mi.id = claimed.id
 		RETURNING mi.id::text, mi.migration_id::text, m.user_id::text, m.source_account_id::text,
 			mi.source_entry_id, mi.entry_type, mi.depth, mi.lease_version, mi.attempt_count, mi.max_attempts`, migrationID, p.WorkerID).Scan(

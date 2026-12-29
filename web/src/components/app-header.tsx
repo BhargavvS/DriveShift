@@ -1,8 +1,6 @@
 "use client";
 
 import { usePathname } from "next/navigation";
-import { CloudUploadIcon } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -26,10 +24,6 @@ export function AppHeader() {
       <span className="text-sm font-medium">{title}</span>
       <div className="ml-auto flex items-center gap-2">
         <ThemeToggle />
-        <Badge variant="outline" className="hidden bg-card/60 font-mono text-[10px] uppercase backdrop-blur sm:inline-flex">
-          <CloudUploadIcon data-icon="inline-start" />
-          Demo data
-        </Badge>
       </div>
     </header>
   );

@@ -34,6 +34,7 @@ type Account struct {
 	CanDestination     bool       `json:"canDestination"`
 	LastValidatedAt    *time.Time `json:"lastValidatedAt"`
 	LastTokenRefreshAt *time.Time `json:"lastTokenRefreshAt"`
+	CreatedAt          *time.Time `json:"createdAt,omitempty"`
 }
 
 type row struct {
@@ -90,14 +91,14 @@ func mergeScopes(a, b []string) []string {
 }
 
 const accountCols = `id::text, provider, provider_subject, email, COALESCE(display_name,''), status,
-	granted_scopes, last_validated_at, last_token_refresh_at,
+	granted_scopes, last_validated_at, last_token_refresh_at, created_at,
 	encrypted_access_token, encrypted_refresh_token, token_expires_at`
 
 func scanRow(sc func(dest ...any) error) (*row, error) {
 	var r row
 	var scopes []string
 	err := sc(&r.ID, &r.Provider, &r.ProviderSubject, &r.Email, &r.DisplayName,
-		&r.Status, &scopes, &r.LastValidatedAt, &r.LastTokenRefreshAt,
+		&r.Status, &scopes, &r.LastValidatedAt, &r.LastTokenRefreshAt, &r.CreatedAt,
 		&r.encAccess, &r.encRefresh, &r.expiresAt)
 	if err != nil {
 		return nil, err
