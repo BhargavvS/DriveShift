@@ -136,8 +136,13 @@ func Load() (*Config, error) {
 		PublicAPIURL:        strings.TrimRight(envOr("PUBLIC_API_BASE_URL", "http://localhost:8080"), "/"),
 		GoogleClientID:      os.Getenv("GOOGLE_CLIENT_ID"),
 		GoogleClientSecret:  os.Getenv("GOOGLE_CLIENT_SECRET"),
-		SourceScopes:        parseScopes(envOr("GOOGLE_SOURCE_SCOPES", "openid,profile,email,https://www.googleapis.com/auth/drive.readonly")),
-		DestinationScopes:   parseScopes(envOr("GOOGLE_DESTINATION_SCOPES", "openid,profile,email,https://www.googleapis.com/auth/drive.file")),
+		// Full drive scope for both intents: verified live 2026-12-29 that
+		// drive.readonly/drive.file tokens get storageQuota silently omitted
+		// and rootFolderId rejected (400 invalidParameter) by about.get —
+		// those fields require the full drive scope. It also satisfies the
+		// FR15 cleanup scope gate and destination-authenticated copies.
+		SourceScopes:        parseScopes(envOr("GOOGLE_SOURCE_SCOPES", "openid,profile,email,https://www.googleapis.com/auth/drive")),
+		DestinationScopes:   parseScopes(envOr("GOOGLE_DESTINATION_SCOPES", "openid,profile,email,https://www.googleapis.com/auth/drive")),
 		SessionCookieSecure: envOr("SESSION_COOKIE_SECURE", "false") == "true",
 	}
 	if strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")) == "" {

@@ -37,11 +37,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.PreviewMaxBytes != 25<<20 || cfg.PreviewPDFMaxBytes != 100<<20 {
 		t.Fatalf("preview defaults = %d/%d", cfg.PreviewMaxBytes, cfg.PreviewPDFMaxBytes)
 	}
-	// Default scope sets by connect intent (FR2 §3.2).
-	if !contains(cfg.SourceScopes, "https://www.googleapis.com/auth/drive.readonly") {
+	// Default scope sets: full drive for both intents (about.get storageQuota
+	// and rootFolderId are rejected/omitted for readonly/file-only tokens).
+	if !contains(cfg.SourceScopes, "https://www.googleapis.com/auth/drive") {
 		t.Fatalf("source scopes = %v", cfg.SourceScopes)
 	}
-	if !contains(cfg.DestinationScopes, "https://www.googleapis.com/auth/drive.file") {
+	if !contains(cfg.DestinationScopes, "https://www.googleapis.com/auth/drive") {
 		t.Fatalf("destination scopes = %v", cfg.DestinationScopes)
 	}
 	// Redirect defaults derive from PublicAPIURL (FR1/FR2 callbacks).
