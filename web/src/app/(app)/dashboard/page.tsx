@@ -2,13 +2,16 @@
 
 import Link from "next/link";
 import {
+  ArrowRightIcon,
   CheckCircle2Icon,
   FolderSyncIcon,
   HardDriveIcon,
   Link2Icon,
   PlusIcon,
+  TriangleAlertIcon,
 } from "lucide-react";
 import { ConnectedAccounts } from "@/components/connected-accounts";
+import { StatusBadge } from "@/components/status-badge";
 import { MigrationHero } from "@/components/migration-hero";
 import { RecentMigrations } from "@/components/recent-migrations";
 import { StorageDonut } from "@/components/storage-donut";
@@ -102,6 +105,14 @@ export default function DashboardPage() {
   const storageTracked = accounts
     .filter((a) => a.storageAvailable)
     .reduce((s, a) => s + a.quotaUsedBytes, 0);
+  // Migrations/accounts that need the user's action, shown under the
+  // storage card so the right-hand column is filled with signal, not space.
+  const attentionMigrations = migrations.filter((m) =>
+    ["ACTION_REQUIRED", "AWAITING_APPROVAL", "FAILED", "PARTIALLY_COMPLETED"].includes(
+      m.status,
+    ),
+  );
+  const reauthAccounts = accounts.filter((a) => a.status === "REAUTH_REQUIRED");
 
   const stats = [
     {
@@ -186,15 +197,76 @@ export default function DashboardPage() {
           </CardContent>
         </Card>
 
-        <Card className="glass xl:col-span-2">
-          <CardHeader>
-            <CardTitle>Storage distribution</CardTitle>
-            <CardDescription>Used space per connected account.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <StorageDonut accounts={accounts} />
-          </CardContent>
-        </Card>
+        <div className="flex flex-col gap-4 xl:col-span-2">
+          <Card className="glass">
+            <CardHeader>
+              <CardTitle>Storage distribution</CardTitle>
+              <CardDescription>Used space per connected account.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <StorageDonut accounts={accounts} />
+            </CardContent>
+          </Card>
+
+          <Card className="glass">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <TriangleAlertIcon className="size-4 text-muted-foreground" />
+                Needs attention
+                {(attentionMigrations.length > 0 || reauthAccounts.length > 0) && (
+                  <span className="rounded-full bg-destructive px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                    {attentionMigrations.length + reauthAccounts.length}
+                  </span>
+                )}
+              </CardTitle>
+              <CardDescription>
+                Migrations waiting on you, and accounts needing reconnect.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-1">
+              {attentionMigrations.length === 0 && reauthAccounts.length === 0 ? (
+                <p className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
+                  <CheckCircle2Icon className="size-4 text-emerald-500" />
+                  All clear — nothing needs your action.
+                </p>
+              ) : (
+                <>
+                  {attentionMigrations.map((m) => (
+                    <Link
+                      key={m.id}
+                      href={`/history/${m.id}`}
+                      className="group flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-muted/60"
+                    >
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-sm font-medium">{m.title}</span>
+                        <span className="truncate font-mono text-xs text-muted-foreground">
+                          {m.sourceEmail} → {m.destinationEmail}
+                        </span>
+                      </span>
+                      <StatusBadge status={m.status} />
+                      <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+                    </Link>
+                  ))}
+                  {reauthAccounts.map((a) => (
+                    <Link
+                      key={a.id}
+                      href="/accounts"
+                      className="group flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-muted/60"
+                    >
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-sm font-medium">{a.email}</span>
+                        <span className="text-xs text-muted-foreground">
+                          Reconnect required — credentials rejected by Google
+                        </span>
+                      </span>
+                      <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+                    </Link>
+                  ))}
+                </>
+              )}
+            </CardContent>
+          </Card>
+        </div>
       </div>
 
       <Card className="glass">
