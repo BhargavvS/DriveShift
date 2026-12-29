@@ -108,10 +108,17 @@ export default function DashboardPage() {
   // Migrations/accounts that need the user's action, shown under the
   // storage card so the right-hand column is filled with signal, not space.
   const attentionMigrations = migrations.filter((m) =>
-    ["ACTION_REQUIRED", "AWAITING_APPROVAL", "FAILED", "PARTIALLY_COMPLETED"].includes(
+    ["ACTION_REQUIRED", "AWAITING_APPROVAL", "FAILED", "PARTIALLY_COMPLETED", "PAUSED"].includes(
       m.status,
     ),
   );
+  const ACTION_HINTS: Record<string, string> = {
+    ACTION_REQUIRED: "Reconnect the account, then resume",
+    AWAITING_APPROVAL: "Approve source cleanup to finish",
+    PAUSED: "Resume when ready",
+    FAILED: "Review and retry",
+    PARTIALLY_COMPLETED: "Review and retry failed items",
+  };
   const reauthAccounts = accounts.filter((a) => a.status === "REAUTH_REQUIRED");
 
   const stats = [
@@ -252,6 +259,15 @@ export default function DashboardPage() {
                         <span className="truncate font-mono text-xs text-muted-foreground">
                           {m.sourceEmail} → {m.destinationEmail}
                         </span>
+                        <span
+                          className={
+                            m.status === "ACTION_REQUIRED" || m.status === "AWAITING_APPROVAL"
+                              ? "text-[11px] font-medium text-amber-600 dark:text-amber-400"
+                              : "text-[11px] text-muted-foreground"
+                          }
+                        >
+                          {ACTION_HINTS[m.status]}
+                        </span>
                       </span>
                       <StatusBadge status={m.status} />
                       <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
@@ -268,6 +284,9 @@ export default function DashboardPage() {
                         <span className="text-xs text-muted-foreground">
                           Reconnect required — credentials rejected by Google
                         </span>
+                      </span>
+                      <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600 ring-1 ring-amber-500/30 dark:text-amber-400">
+                        Reconnect
                       </span>
                       <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
                     </Link>
